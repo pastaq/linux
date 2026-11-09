@@ -858,6 +858,10 @@ static int hid_go_legacy_errno(u8 code)
 	}
 }
 
+#define GO_LEGACY_RESET_SETTLE_MS	8000
+
+static void hid_go_legacy_cfg_setup(struct go_cfg_drvdata *drvdata);
+
 /*
  * Send a legacy config command and wait for its reply. The device byte is
  * part of the content for this protocol, so matching defaults to the
@@ -1155,6 +1159,21 @@ static int hid_go_legacy_rgb_quick_event(struct go_cfg_drvdata *drvdata,
 	}
 }
 
+static int hid_go_legacy_reset_event(struct go_cfg_drvdata *drvdata,
+				     struct command_report *cmd_rep)
+{
+	if (cmd_rep->id < 5)
+		return -EBADMSG;
+
+	/* Pads ack with the normal 6-byte frame, RX/dongle with a 5-byte
+	 * frame; the status byte sits at [5] in both.
+	 */
+	if (cmd_rep->data[0] == 0x01)
+		return 0;
+
+	return hid_go_legacy_errno(cmd_rep->data[0]);
+}
+
 /* Content: device, effect, r, g, b, brightness, speed, profile */
 static int legacy_rgb_set_profile(struct go_cfg_drvdata *drvdata, u8 effect,
 				  enum led_brightness brightness)
@@ -1343,6 +1362,8 @@ static int hid_go_legacy_raw_event(struct go_cfg_drvdata *drvdata,
 		return hid_go_legacy_device_state_event(drvdata, cmd_rep);
 	case LEGACY_GET_AUTO_SLEEP_TIME:
 		return hid_go_legacy_auto_sleep_event(drvdata, cmd_rep);
+	case LEGACY_RESET:
+		return hid_go_legacy_reset_event(drvdata, cmd_rep);
 	case LEGACY_DPI:
 		return hid_go_legacy_dpi_event(drvdata, cmd_rep);
 	case LEGACY_FPS_MODE:
@@ -3991,6 +4012,54 @@ static DEVICE_ATTR_RW_NAMED(legacy_legion, "legion_swap");
 static DEVICE_ATTR_RO_NAMED(legacy_gamepad_mode, "gamepad_mode");
 static DEVICE_ATTR_RO_NAMED(legacy_gamepad_mode_index, "gamepad_mode_index");
 
+/* Legacy (2023) factory reset, one attribute per storage domain */
+static ssize_t legacy_reset_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count,
+				  enum dev_type device_type)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 content[1] = { device_type };
+	u8 val;
+	int ret;
+
+	/* Same convention as Go 2: write 1 to trigger the reset. */
+	ret = kstrtou8(buf, 10, &val);
+	if (ret)
+		return ret;
+
+	if (val != GO_GP_RESET_SUCCESS)
+		return -EINVAL;
+
+	/* The MCU only accepts per-device resets; dev=00 is rejected. */
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_RESET, 0x01, content,
+				    sizeof(content), 0, 0);
+	if (ret)
+		return ret;
+
+	/* The reset is asynchronous; settings revert seconds after the ack.
+	 * Wait out the settle window and refresh the cached state.
+	 */
+	msleep(GO_LEGACY_RESET_SETTLE_MS);
+	hid_go_legacy_cfg_setup(drvdata);
+
+	return count;
+}
+
+#define LEGO_LEGACY_RESET_ATTR(_name, _attrname, _dtype)                   \
+	static ssize_t _name##_store(struct device *dev,                   \
+				     struct device_attribute *attr,            \
+				     const char *buf, size_t count)            \
+	{                                                                   \
+		return legacy_reset_store(dev, attr, buf, count, _dtype);       \
+	}                                                                   \
+	static DEVICE_ATTR_WO_NAMED(_name, _attrname)
+
+LEGO_LEGACY_RESET_ATTR(legacy_reset_mcu, "reset", USB_MCU);
+LEGO_LEGACY_RESET_ATTR(legacy_reset_tx, "reset", TX_DONGLE);
+LEGO_LEGACY_RESET_ATTR(legacy_reset_left, "reset", LEFT_CONTROLLER);
+LEGO_LEGACY_RESET_ATTR(legacy_reset_right, "reset", RIGHT_CONTROLLER);
+
 /* Legacy (2023) auto-sleep attributes */
 static ssize_t legacy_auto_sleep_show(struct device *dev,
 				      struct device_attribute *attr, char *buf,
@@ -4119,6 +4188,7 @@ LEGO_LEGACY_VERSION_ATTR(legacy_firmware_mcu, "firmware_version", USB_MCU,
 
 static struct attribute *legacy_mcu_attrs[] = {
 	&dev_attr_legacy_abxy.attr,
+	&dev_attr_legacy_reset_mcu.attr,
 	&dev_attr_legacy_fps_mode.attr,
 	&dev_attr_legacy_fps_mode_index.attr,
 	&dev_attr_legacy_fps_switch_status.attr,
@@ -4146,6 +4216,7 @@ LEGO_LEGACY_VERSION_ATTR(legacy_firmware_tx, "firmware_version", TX_DONGLE,
 
 static struct attribute *legacy_tx_dongle_attrs[] = {
 	&dev_attr_legacy_product_tx.attr,
+	&dev_attr_legacy_reset_tx.attr,
 	&dev_attr_legacy_protocol_tx.attr,
 	&dev_attr_legacy_firmware_tx.attr,
 	NULL,
@@ -4171,6 +4242,7 @@ static struct attribute *legacy_left_gamepad_attrs[] = {
 	&dev_attr_legacy_auto_sleep_left_range.attr,
 	&dev_attr_legacy_gyro_left.attr,
 	&dev_attr_legacy_product_left.attr,
+	&dev_attr_legacy_reset_left.attr,
 	&dev_attr_legacy_sensor_left.attr,
 	&dev_attr_legacy_calibrate_stick_left.attr,
 	&dev_attr_legacy_trigg_dz_left.attr,
@@ -4200,6 +4272,7 @@ static struct attribute *legacy_right_gamepad_attrs[] = {
 	&dev_attr_legacy_auto_sleep_right_range.attr,
 	&dev_attr_legacy_gyro_right.attr,
 	&dev_attr_legacy_product_right.attr,
+	&dev_attr_legacy_reset_right.attr,
 	&dev_attr_legacy_sensor_right.attr,
 	&dev_attr_legacy_calibrate_stick_right.attr,
 	&dev_attr_legacy_trigg_dz_right.attr,
