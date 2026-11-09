@@ -106,7 +106,10 @@ struct go_cfg_drvdata {
 	u8 legacy_trigg_dz[RIGHT_CONTROLLER + 1];
 	u8 legacy_trigg_margin[RIGHT_CONTROLLER + 1];
 	u8 legacy_cal_mode;
+	u8 legacy_battery[RIGHT_CONTROLLER + 1];
+	u8 legacy_battery_state[RIGHT_CONTROLLER + 1];
 	u8 legacy_cal_state[RIGHT_CONTROLLER + 1];
+	u8 legacy_link[RIGHT_CONTROLLER + 1];
 	u8 gp_left_auto_sleep_time;
 	u8 gp_left_gyro_cal_status;
 	u8 gp_left_joy_cal_status;
@@ -944,7 +947,51 @@ enum legacy_feature {
 	LFEAT_CAL_RIGHT,
 	LFEAT_FPS_SWITCH,
 	LFEAT_FPS_MODE,
+	LFEAT_BATTERY_LEFT,
+	LFEAT_BATTERY_RIGHT,
+	LFEAT_LINK_LEFT,
+	LFEAT_LINK_RIGHT,
 };
+
+static int hid_go_legacy_device_state_event(struct go_cfg_drvdata *drvdata,
+					    struct command_report *cmd_rep)
+{
+	int dev;
+
+	/* Command reply: subID 02, no content echo, trailing byte. */
+	if (cmd_rep->sub_cmd == 0x02) {
+		if (cmd_rep->id < 6)
+			return -EBADMSG;
+
+		drvdata->legacy_link[LEFT_CONTROLLER] = cmd_rep->data[0];
+		drvdata->legacy_link[RIGHT_CONTROLLER] = cmd_rep->data[1];
+		set_bit(LFEAT_LINK_LEFT, &drvdata->legacy_features);
+		set_bit(LFEAT_LINK_RIGHT, &drvdata->legacy_features);
+		return 0;
+	}
+
+	/* Periodic state event (len 0x3c): battery and link fields. */
+	if (cmd_rep->id < 14)
+		return -EBADMSG;
+
+	drvdata->legacy_battery[LEFT_CONTROLLER] = cmd_rep->data[0];
+	drvdata->legacy_battery_state[LEFT_CONTROLLER] = cmd_rep->data[1];
+	drvdata->legacy_battery[RIGHT_CONTROLLER] = cmd_rep->data[2];
+	drvdata->legacy_battery_state[RIGHT_CONTROLLER] = cmd_rep->data[3];
+	drvdata->legacy_link[LEFT_CONTROLLER] = cmd_rep->data[7];
+	drvdata->legacy_link[RIGHT_CONTROLLER] = cmd_rep->data[8];
+
+	for (dev = LEFT_CONTROLLER; dev <= RIGHT_CONTROLLER; dev++) {
+		set_bit(dev == LEFT_CONTROLLER ? LFEAT_BATTERY_LEFT :
+						LFEAT_BATTERY_RIGHT,
+			&drvdata->legacy_features);
+		set_bit(dev == LEFT_CONTROLLER ? LFEAT_LINK_LEFT :
+						LFEAT_LINK_RIGHT,
+			&drvdata->legacy_features);
+	}
+
+	return 0;
+}
 
 static int hid_go_legacy_fps_event(struct go_cfg_drvdata *drvdata,
 				   struct command_report *cmd_rep)
@@ -1265,9 +1312,10 @@ static int hid_go_legacy_raw_event(struct go_cfg_drvdata *drvdata,
 	case LEGACY_EVT_CAL_DONE:
 		return hid_go_legacy_cal_done_event(drvdata, cmd_rep);
 	case LEGACY_EVT_GYRO_CAL_DONE:
-	case LEGACY_EVT_DEVICE_STATE:
-		/* Inbound events gain handlers with their feature patches. */
+		/* Inbound event gains a handler with its feature patch. */
 		return 0;
+	case LEGACY_EVT_DEVICE_STATE:
+		return hid_go_legacy_device_state_event(drvdata, cmd_rep);
 	case LEGACY_GET_AUTO_SLEEP_TIME:
 		return hid_go_legacy_auto_sleep_event(drvdata, cmd_rep);
 	case LEGACY_DPI:
@@ -3179,6 +3227,55 @@ static const struct attribute_group legacy_touchpad_attr_group = {
 	.attrs = legacy_touchpad_attrs,
 };
 
+/* Legacy (2023) battery and connection attributes */
+static ssize_t legacy_battery_show(struct device *dev,
+				   struct device_attribute *attr, char *buf,
+				   enum dev_type device_type)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+
+	if (!test_bit(device_type == LEFT_CONTROLLER ? LFEAT_BATTERY_LEFT :
+							LFEAT_BATTERY_RIGHT,
+		      &drvdata->legacy_features))
+		return -ENODEV;
+
+	return sysfs_emit(buf, "%u\n",
+			  drvdata->legacy_battery[device_type]);
+}
+
+#define LEGO_LEGACY_STATE_ATTR(_name, _attrname, _dtype, _fn)              \
+	static ssize_t _name##_show(struct device *dev,                    \
+				    struct device_attribute *attr, char *buf)    \
+	{                                                                   \
+		return _fn##_show(dev, attr, buf, _dtype);                     \
+	}                                                                   \
+	static DEVICE_ATTR_RO_NAMED(_name, _attrname)
+
+LEGO_LEGACY_STATE_ATTR(legacy_battery_left, "battery", LEFT_CONTROLLER,
+		       legacy_battery);
+LEGO_LEGACY_STATE_ATTR(legacy_battery_right, "battery", RIGHT_CONTROLLER,
+		       legacy_battery);
+
+static ssize_t legacy_connection_show(struct device *dev,
+				      struct device_attribute *attr, char *buf,
+				      enum dev_type device_type)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+
+	if (!test_bit(device_type == LEFT_CONTROLLER ? LFEAT_LINK_LEFT :
+						       LFEAT_LINK_RIGHT,
+		      &drvdata->legacy_features))
+		return -ENODEV;
+
+	/* Raw link code; only the attached value 0x02 is verified. */
+	return sysfs_emit(buf, "%u\n", drvdata->legacy_link[device_type]);
+}
+
+LEGO_LEGACY_STATE_ATTR(legacy_connection_left, "connection", LEFT_CONTROLLER,
+		       legacy_connection);
+LEGO_LEGACY_STATE_ATTR(legacy_connection_right, "connection", RIGHT_CONTROLLER,
+		       legacy_connection);
+
 /* Legacy (2023) stick calibration attribute (three-state flow) */
 static ssize_t legacy_calibrate_stick_show(struct device *dev,
 					   struct device_attribute *attr,
@@ -3965,6 +4062,8 @@ LEGO_LEGACY_VERSION_ATTR(legacy_firmware_left, "firmware_version",
 
 static struct attribute *legacy_left_gamepad_attrs[] = {
 	&dev_attr_legacy_auto_sleep_left.attr,
+	&dev_attr_legacy_battery_left.attr,
+	&dev_attr_legacy_connection_left.attr,
 	&dev_attr_legacy_auto_sleep_left_range.attr,
 	&dev_attr_legacy_gyro_left.attr,
 	&dev_attr_legacy_product_left.attr,
@@ -3991,6 +4090,8 @@ LEGO_LEGACY_VERSION_ATTR(legacy_firmware_right, "firmware_version",
 
 static struct attribute *legacy_right_gamepad_attrs[] = {
 	&dev_attr_legacy_auto_sleep_right.attr,
+	&dev_attr_legacy_battery_right.attr,
+	&dev_attr_legacy_connection_right.attr,
 	&dev_attr_legacy_auto_sleep_right_range.attr,
 	&dev_attr_legacy_gyro_right.attr,
 	&dev_attr_legacy_product_right.attr,
