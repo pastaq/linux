@@ -91,6 +91,8 @@ struct go_cfg_drvdata {
 	/* Gamepad Variables */
 	u8 fps_mode;
 	u8 gp_mode;
+	u32 legacy_dpi_current;
+	u32 legacy_dpi_values[4];
 	u8 legacy_abxy_mode;
 	u8 legacy_gyro_status[RIGHT_CONTROLLER + 1];
 	u8 legacy_legion_mode;
@@ -813,6 +815,7 @@ enum legacy_command_id {
 	LEGACY_RGB_PROFILE		= 0x71,
 	LEGACY_RGB_SET			= 0x72,
 	LEGACY_RGB_QUICK		= 0x73,
+	LEGACY_DPI			= 0x68,
 	LEGACY_DEVICE_STATE		= 0x74,
 	LEGACY_TRACKPAD			= 0x76,
 	LEGACY_VERSION			= 0x79,
@@ -920,7 +923,35 @@ enum legacy_feature {
 	LFEAT_SENSOR_DATA_LEFT,
 	LFEAT_SENSOR_DATA_RIGHT,
 	LFEAT_TOUCHPAD,
+	LFEAT_DPI,
+	LFEAT_DPI_LIST,
 };
+
+static int hid_go_legacy_dpi_event(struct go_cfg_drvdata *drvdata,
+				   struct command_report *cmd_rep)
+{
+	int i;
+
+	switch (cmd_rep->sub_cmd) {
+	case 0x01:
+		if (cmd_rep->id < 9)
+			return -EBADMSG;
+		drvdata->legacy_dpi_current =
+			get_unaligned_be32(&cmd_rep->data[0]);
+		set_bit(LFEAT_DPI, &drvdata->legacy_features);
+		return 0;
+	case 0x02:
+		if (cmd_rep->id < 21)
+			return -EBADMSG;
+		for (i = 0; i < ARRAY_SIZE(drvdata->legacy_dpi_values); i++)
+			drvdata->legacy_dpi_values[i] =
+				get_unaligned_be32(&cmd_rep->data[4 * i]);
+		set_bit(LFEAT_DPI_LIST, &drvdata->legacy_features);
+		return 0;
+	default:
+		return hid_go_legacy_ack(cmd_rep); /* SET acks */
+	}
+}
 
 static int hid_go_legacy_touchpad_event(struct go_cfg_drvdata *drvdata,
 					struct command_report *cmd_rep)
@@ -1067,6 +1098,8 @@ static int hid_go_legacy_raw_event(struct go_cfg_drvdata *drvdata,
 		return 0;
 	case LEGACY_GET_AUTO_SLEEP_TIME:
 		return hid_go_legacy_auto_sleep_event(drvdata, cmd_rep);
+	case LEGACY_DPI:
+		return hid_go_legacy_dpi_event(drvdata, cmd_rep);
 	case LEGACY_GYRO:
 		return hid_go_legacy_gyro_event(drvdata, cmd_rep);
 	case LEGACY_TOUCHPAD:
@@ -2719,6 +2752,105 @@ static int legacy_bool_parse(const char *buf, u8 on, u8 *out)
 	return 0;
 }
 
+/* Legacy (2023) mouse DPI attributes */
+static int legacy_dpi_get_list(struct go_cfg_drvdata *drvdata)
+{
+	u8 dev_byte = RIGHT_CONTROLLER;
+
+	if (test_bit(LFEAT_DPI_LIST, &drvdata->legacy_features))
+		return 0;
+
+	return hid_go_legacy_request(drvdata->hdev, LEGACY_DPI, 0x02, &dev_byte,
+				     sizeof(dev_byte), 0, 0);
+}
+
+static ssize_t legacy_fps_mode_dpi_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 dev_byte = RIGHT_CONTROLLER;
+	int ret;
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_DPI, 0x01, &dev_byte,
+				    sizeof(dev_byte), 0, 0);
+	if (ret)
+		return ret;
+
+	if (!test_bit(LFEAT_DPI, &drvdata->legacy_features))
+		return -ENODEV;
+
+	return sysfs_emit(buf, "%u\n", drvdata->legacy_dpi_current);
+}
+
+static ssize_t legacy_fps_mode_dpi_store(struct device *dev,
+					 struct device_attribute *attr,
+					 const char *buf, size_t count)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 content[5] = { RIGHT_CONTROLLER };
+	bool valid = false;
+	u32 value;
+	int i, ret;
+
+	ret = kstrtou32(buf, 10, &value);
+	if (ret)
+		return ret;
+
+	ret = legacy_dpi_get_list(drvdata);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < ARRAY_SIZE(drvdata->legacy_dpi_values); i++) {
+		if (drvdata->legacy_dpi_values[i] == value) {
+			valid = true;
+			break;
+		}
+	}
+
+	if (!valid)
+		return -EINVAL;
+
+	put_unaligned_be32(value, &content[1]);
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_DPI, 0x03, content,
+				    sizeof(content), 0, 0);
+	if (ret)
+		return ret;
+
+	drvdata->legacy_dpi_current = value;
+	set_bit(LFEAT_DPI, &drvdata->legacy_features);
+
+	return count;
+}
+
+static ssize_t legacy_fps_mode_dpi_index_show(struct device *dev,
+					      struct device_attribute *attr,
+					      char *buf)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	ssize_t count = 0;
+	int i, ret;
+
+	ret = legacy_dpi_get_list(drvdata);
+	if (ret)
+		return ret;
+
+	if (!test_bit(LFEAT_DPI_LIST, &drvdata->legacy_features))
+		return -ENODEV;
+
+	for (i = 0; i < ARRAY_SIZE(drvdata->legacy_dpi_values); i++)
+		count += sysfs_emit_at(buf, count, "%u ",
+				       drvdata->legacy_dpi_values[i]);
+
+	if (count)
+		buf[count - 1] = '\n';
+
+	return count;
+}
+
+static DEVICE_ATTR_RW_NAMED(legacy_fps_mode_dpi, "fps_mode_dpi");
+static DEVICE_ATTR_RO_NAMED(legacy_fps_mode_dpi_index, "fps_mode_dpi_index");
+
 /* Legacy (2023) touchpad attributes */
 static ssize_t legacy_touchpad_show(struct device *dev,
 				    struct device_attribute *attr, char *buf)
@@ -3140,6 +3272,8 @@ LEGO_LEGACY_VERSION_ATTR(legacy_firmware_mcu, "firmware_version", USB_MCU,
 
 static struct attribute *legacy_mcu_attrs[] = {
 	&dev_attr_legacy_abxy.attr,
+	&dev_attr_legacy_fps_mode_dpi.attr,
+	&dev_attr_legacy_fps_mode_dpi_index.attr,
 	&dev_attr_legacy_gamepad_mode.attr,
 	&dev_attr_legacy_gamepad_mode_index.attr,
 	&dev_attr_legacy_legion.attr,
@@ -3305,6 +3439,12 @@ static void hid_go_legacy_cfg_setup(struct go_cfg_drvdata *drvdata)
 		hid_go_legacy_get_warn(drvdata, LEGACY_GYRO, 0x08, dev,
 				       CMD_MATCH_DEV, "gyro sensor data");
 	}
+
+	dev = LEFT_CONTROLLER;
+	hid_go_legacy_get_warn(drvdata, LEGACY_DPI, 0x01, RIGHT_CONTROLLER, 0,
+			       "mouse DPI");
+	hid_go_legacy_get_warn(drvdata, LEGACY_DPI, 0x02, RIGHT_CONTROLLER, 0,
+			       "mouse DPI list");
 
 	hid_go_legacy_get_warn(drvdata, LEGACY_TOUCHPAD, 0x01, LEFT_CONTROLLER,
 			       0, "touchpad state");
