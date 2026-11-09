@@ -109,6 +109,7 @@ struct go_cfg_drvdata {
 	u8 legacy_battery[RIGHT_CONTROLLER + 1];
 	u8 legacy_battery_state[RIGHT_CONTROLLER + 1];
 	u8 legacy_cal_state[RIGHT_CONTROLLER + 1];
+	u8 legacy_gyro_cal_state[RIGHT_CONTROLLER + 1];
 	u8 legacy_link[RIGHT_CONTROLLER + 1];
 	u8 gp_left_auto_sleep_time;
 	u8 gp_left_gyro_cal_status;
@@ -951,7 +952,32 @@ enum legacy_feature {
 	LFEAT_BATTERY_RIGHT,
 	LFEAT_LINK_LEFT,
 	LFEAT_LINK_RIGHT,
+	LFEAT_GYRO_CAL_LEFT,
+	LFEAT_GYRO_CAL_RIGHT,
 };
+
+static int hid_go_legacy_gyro_cal_done_event(struct go_cfg_drvdata *drvdata,
+					     struct command_report *cmd_rep
+					     __maybe_unused)
+{
+	int dev;
+
+	for (dev = LEFT_CONTROLLER; dev <= RIGHT_CONTROLLER; dev++) {
+		if (!test_bit(dev == LEFT_CONTROLLER ? LFEAT_GYRO_CAL_LEFT :
+						      LFEAT_GYRO_CAL_RIGHT,
+			      &drvdata->legacy_features))
+			continue;
+
+		drvdata->legacy_gyro_cal_state[dev] = 0;
+	}
+
+	sysfs_notify(&drvdata->hdev->dev.kobj, "left_gamepad",
+		     "calibrate_gyro");
+	sysfs_notify(&drvdata->hdev->dev.kobj, "right_gamepad",
+		     "calibrate_gyro");
+
+	return 0;
+}
 
 static int hid_go_legacy_device_state_event(struct go_cfg_drvdata *drvdata,
 					    struct command_report *cmd_rep)
@@ -1312,8 +1338,7 @@ static int hid_go_legacy_raw_event(struct go_cfg_drvdata *drvdata,
 	case LEGACY_EVT_CAL_DONE:
 		return hid_go_legacy_cal_done_event(drvdata, cmd_rep);
 	case LEGACY_EVT_GYRO_CAL_DONE:
-		/* Inbound event gains a handler with its feature patch. */
-		return 0;
+		return hid_go_legacy_gyro_cal_done_event(drvdata, cmd_rep);
 	case LEGACY_EVT_DEVICE_STATE:
 		return hid_go_legacy_device_state_event(drvdata, cmd_rep);
 	case LEGACY_GET_AUTO_SLEEP_TIME:
@@ -3227,6 +3252,84 @@ static const struct attribute_group legacy_touchpad_attr_group = {
 	.attrs = legacy_touchpad_attrs,
 };
 
+/* Legacy (2023) gyro calibration attribute (auto-completes via event) */
+static ssize_t legacy_calibrate_gyro_show(struct device *dev,
+					  struct device_attribute *attr,
+					  char *buf, enum dev_type device_type)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 state = drvdata->legacy_gyro_cal_state[device_type];
+
+	if (!test_bit(device_type == LEFT_CONTROLLER ? LFEAT_GYRO_CAL_LEFT :
+						       LFEAT_GYRO_CAL_RIGHT,
+		      &drvdata->legacy_features))
+		return -ENODEV;
+
+	if (state >= ARRAY_SIZE(legacy_cal_state_text))
+		return -ENODEV;
+
+	return sysfs_emit(buf, "%s\n", legacy_cal_state_text[state]);
+}
+
+static ssize_t legacy_calibrate_gyro_store(struct device *dev,
+					   struct device_attribute *attr,
+					   const char *buf, size_t count,
+					   enum dev_type device_type)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 content[1] = { device_type };
+	bool start = false;
+	const char *group;
+	u8 command_id;
+	int ret;
+
+	if (sysfs_streq(buf, "start")) {
+		command_id = LEGACY_GYRO_CAL;
+		start = true;
+	} else if (sysfs_streq(buf, "stop")) {
+		command_id = LEGACY_GYRO_CAL_STOP;
+	} else {
+		return -EINVAL;
+	}
+
+	/* Stop with nothing active fails with code 02 (maps to an error). */
+	ret = hid_go_legacy_request(drvdata->hdev, command_id, 0x01, content,
+				    sizeof(content), device_type,
+				    CMD_MATCH_DEV);
+	if (ret)
+		return ret;
+
+	drvdata->legacy_gyro_cal_state[device_type] = start ? 1 : 0;
+	set_bit(device_type == LEFT_CONTROLLER ? LFEAT_GYRO_CAL_LEFT :
+						 LFEAT_GYRO_CAL_RIGHT,
+			&drvdata->legacy_features);
+
+	group = device_type == LEFT_CONTROLLER ? "left_gamepad" : "right_gamepad";
+	sysfs_notify(&drvdata->hdev->dev.kobj, group, "calibrate_gyro");
+
+	return count;
+}
+
+#define LEGO_LEGACY_GYRO_CAL_ATTR(_name, _attrname, _dtype)                \
+	static ssize_t _name##_show(struct device *dev,                    \
+				    struct device_attribute *attr, char *buf)    \
+	{                                                                   \
+		return legacy_calibrate_gyro_show(dev, attr, buf, _dtype);       \
+	}                                                                   \
+	static ssize_t _name##_store(struct device *dev,                     \
+				     struct device_attribute *attr,            \
+				     const char *buf, size_t count)            \
+	{                                                                   \
+		return legacy_calibrate_gyro_store(dev, attr, buf, count,        \
+						   _dtype);                        \
+	}                                                                   \
+	static DEVICE_ATTR_RW_NAMED(_name, _attrname)
+
+LEGO_LEGACY_GYRO_CAL_ATTR(legacy_calibrate_gyro_left, "calibrate_gyro",
+			  LEFT_CONTROLLER);
+LEGO_LEGACY_GYRO_CAL_ATTR(legacy_calibrate_gyro_right, "calibrate_gyro",
+			  RIGHT_CONTROLLER);
+
 /* Legacy (2023) battery and connection attributes */
 static ssize_t legacy_battery_show(struct device *dev,
 				   struct device_attribute *attr, char *buf,
@@ -4063,6 +4166,7 @@ LEGO_LEGACY_VERSION_ATTR(legacy_firmware_left, "firmware_version",
 static struct attribute *legacy_left_gamepad_attrs[] = {
 	&dev_attr_legacy_auto_sleep_left.attr,
 	&dev_attr_legacy_battery_left.attr,
+	&dev_attr_legacy_calibrate_gyro_left.attr,
 	&dev_attr_legacy_connection_left.attr,
 	&dev_attr_legacy_auto_sleep_left_range.attr,
 	&dev_attr_legacy_gyro_left.attr,
@@ -4091,6 +4195,7 @@ LEGO_LEGACY_VERSION_ATTR(legacy_firmware_right, "firmware_version",
 static struct attribute *legacy_right_gamepad_attrs[] = {
 	&dev_attr_legacy_auto_sleep_right.attr,
 	&dev_attr_legacy_battery_right.attr,
+	&dev_attr_legacy_calibrate_gyro_right.attr,
 	&dev_attr_legacy_connection_right.attr,
 	&dev_attr_legacy_auto_sleep_right_range.attr,
 	&dev_attr_legacy_gyro_right.attr,
