@@ -845,26 +845,41 @@ passthrough:
 	return 0;
 }
 
-static int mcu_property_out(struct hid_device *hdev, u8 id, u8 command,
-			    u8 index, enum dev_type device, u8 *data, size_t len)
+static int hid_go_send_wait(struct hid_device *hdev, unsigned char *packet,
+			    u8 id, u8 command, u8 index, enum dev_type device,
+			    unsigned int match, unsigned int timeout_ms)
 {
 	struct go_cfg_drvdata *drvdata = hid_get_drvdata(hdev);
-	unsigned char *dmabuf __free(kfree) = NULL;
-	u8 header[] = { GO_OUTPUT_REPORT_ID, id, command, index, device };
-	size_t header_size = ARRAY_SIZE(header);
-	unsigned int match = CMD_MATCH_ID | CMD_MATCH_CMD | CMD_MATCH_SUB |
-			     CMD_MATCH_DEV;
-	unsigned long timeout = msecs_to_jiffies(GO_COMMAND_TIMEOUT_MS);
 	long wait_result;
 	int ret;
 
 	if (!drvdata)
 		return -ENODEV;
 
+	guard(mutex)(&drvdata->cfg_mutex);
+
+	hid_go_cmd_arm(drvdata, id, command, index, device, match);
+	ret = hid_go_send_output_report(hdev, packet);
+	if (ret)
+		return hid_go_cmd_cancel(drvdata, ret);
+
+	wait_result = wait_for_completion_interruptible_timeout(&drvdata->cmd.done,
+							msecs_to_jiffies(timeout_ms));
+	return hid_go_cmd_finish(drvdata, wait_result);
+}
+
+static int mcu_property_out(struct hid_device *hdev, u8 id, u8 command,
+			    u8 index, enum dev_type device, u8 *data, size_t len)
+{
+	unsigned char *dmabuf __free(kfree) = NULL;
+	u8 header[] = { GO_OUTPUT_REPORT_ID, id, command, index, device };
+	size_t header_size = ARRAY_SIZE(header);
+	unsigned int match = CMD_MATCH_ID | CMD_MATCH_CMD | CMD_MATCH_SUB |
+			     CMD_MATCH_DEV;
+
 	if (header_size + len > GO_PACKET_SIZE)
 		return -EINVAL;
 
-	guard(mutex)(&drvdata->cfg_mutex);
 	/* We can't use a devm_alloc reusable buffer without side effects during suspend */
 	dmabuf = kzalloc(GO_PACKET_SIZE, GFP_KERNEL);
 	if (!dmabuf)
@@ -876,14 +891,8 @@ static int mcu_property_out(struct hid_device *hdev, u8 id, u8 command,
 	dev_dbg(&hdev->dev, "Send data as raw output report: [%*ph]\n",
 		GO_PACKET_SIZE, dmabuf);
 
-	hid_go_cmd_arm(drvdata, id, command, index, device, match);
-	ret = hid_go_send_output_report(hdev, dmabuf);
-	if (ret)
-		return hid_go_cmd_cancel(drvdata, ret);
-
-	wait_result = wait_for_completion_interruptible_timeout(&drvdata->cmd.done,
-								timeout);
-	return hid_go_cmd_finish(drvdata, wait_result);
+	return hid_go_send_wait(hdev, dmabuf, id, command, index, device, match,
+				GO_COMMAND_TIMEOUT_MS);
 }
 
 static ssize_t version_show(struct device *dev, struct device_attribute *attr,
