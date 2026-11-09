@@ -91,6 +91,8 @@ struct go_cfg_drvdata {
 	/* Gamepad Variables */
 	u8 fps_mode;
 	u8 gp_mode;
+	u8 legacy_abxy_mode;
+	u8 legacy_legion_mode;
 	u8 gp_left_auto_sleep_time;
 	u8 gp_left_gyro_cal_status;
 	u8 gp_left_joy_cal_status;
@@ -778,6 +780,8 @@ static int hid_go_send_wait(struct hid_device *hdev, unsigned char *packet,
 			    u8 id, u8 command, u8 index, enum dev_type device,
 			    unsigned int match, unsigned int timeout_ms);
 
+static int hid_go_legacy_ack(const struct command_report *cmd_rep);
+
 /*
  * Legacy (2023) Legion Go config protocol. Output frames carry a length
  * byte at [1] counting [1] through the trailing sequence byte, and input
@@ -906,7 +910,29 @@ static void hid_go_legacy_get_warn(struct go_cfg_drvdata *drvdata, u8 id,
 enum legacy_feature {
 	LFEAT_AUTO_SLEEP_LEFT,
 	LFEAT_AUTO_SLEEP_RIGHT,
+	LFEAT_ABXY,
+	LFEAT_LEGION,
 };
+
+static int hid_go_legacy_layout_event(struct go_cfg_drvdata *drvdata,
+				      struct command_report *cmd_rep)
+{
+	if (cmd_rep->id < 6)
+		return -EBADMSG;
+
+	switch (cmd_rep->sub_cmd) {
+	case 0x01:
+		drvdata->legacy_abxy_mode = cmd_rep->data[0];
+		set_bit(LFEAT_ABXY, &drvdata->legacy_features);
+		return 0;
+	case 0x03:
+		drvdata->legacy_legion_mode = cmd_rep->data[0];
+		set_bit(LFEAT_LEGION, &drvdata->legacy_features);
+		return 0;
+	default:
+		return hid_go_legacy_ack(cmd_rep); /* SET acks */
+	}
+}
 
 static int hid_go_legacy_auto_sleep_event(struct go_cfg_drvdata *drvdata,
 					  struct command_report *cmd_rep)
@@ -988,6 +1014,8 @@ static int hid_go_legacy_raw_event(struct go_cfg_drvdata *drvdata,
 		return 0;
 	case LEGACY_GET_AUTO_SLEEP_TIME:
 		return hid_go_legacy_auto_sleep_event(drvdata, cmd_rep);
+	case LEGACY_LAYOUT:
+		return hid_go_legacy_layout_event(drvdata, cmd_rep);
 	case LEGACY_VERSION:
 		return hid_go_legacy_version_event(drvdata, cmd_rep);
 	default:
@@ -2605,6 +2633,129 @@ static const struct attribute_group touchpad_attr_group = {
 	.attrs = touchpad_attrs,
 };
 
+/* Legacy (2023) layout and mode attributes */
+static ssize_t legacy_swap_show(struct go_cfg_drvdata *drvdata, char *buf,
+				enum legacy_feature feat, u8 mode)
+{
+	if (!test_bit(feat, &drvdata->legacy_features))
+		return -ENODEV;
+
+	switch (mode) {
+	case 1:
+		return sysfs_emit(buf, "%s\n", enabled_status_text[FEATURE_DISABLED]);
+	case 2:
+		return sysfs_emit(buf, "%s\n", enabled_status_text[FEATURE_ENABLED]);
+	default:
+		return -ENODEV;
+	}
+}
+
+static ssize_t legacy_abxy_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+
+	return legacy_swap_show(drvdata, buf, LFEAT_ABXY,
+				drvdata->legacy_abxy_mode);
+}
+
+static ssize_t legacy_legion_show(struct device *dev,
+				  struct device_attribute *attr, char *buf)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+
+	return legacy_swap_show(drvdata, buf, LFEAT_LEGION,
+				drvdata->legacy_legion_mode);
+}
+
+static ssize_t legacy_abxy_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 content[2] = { RIGHT_CONTROLLER };
+	int ret;
+
+	ret = sysfs_match_string(enabled_status_text, buf);
+	if (ret < 0)
+		return ret;
+
+	if (ret == FEATURE_UNKNOWN)
+		return -EINVAL;
+
+	content[1] = ret == FEATURE_ENABLED ? 2 : 1;
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_LAYOUT, 0x02,
+				    content, sizeof(content), 0, 0);
+	if (ret)
+		return ret;
+
+	drvdata->legacy_abxy_mode = content[1];
+	set_bit(LFEAT_ABXY, &drvdata->legacy_features);
+
+	return count;
+}
+
+static ssize_t legacy_legion_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 content[2] = { USB_MCU };
+	int ret;
+
+	ret = sysfs_match_string(enabled_status_text, buf);
+	if (ret < 0)
+		return ret;
+
+	if (ret == FEATURE_UNKNOWN)
+		return -EINVAL;
+
+	content[1] = ret == FEATURE_ENABLED ? 2 : 1;
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_LAYOUT, 0x04,
+				    content, sizeof(content), 0, 0);
+	if (ret)
+		return ret;
+
+	drvdata->legacy_legion_mode = content[1];
+	set_bit(LFEAT_LEGION, &drvdata->legacy_features);
+
+	return count;
+}
+
+static ssize_t legacy_gamepad_mode_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+
+	if (drvdata->gp_mode >= ARRAY_SIZE(gamepad_mode_text))
+		return -ENODEV;
+
+	return sysfs_emit(buf, "%s\n", gamepad_mode_text[drvdata->gp_mode]);
+}
+
+static ssize_t legacy_gamepad_mode_index_show(struct device *dev,
+					      struct device_attribute *attr,
+					      char *buf)
+{
+	ssize_t count = 0;
+	unsigned int i;
+
+	for (i = 1; i < ARRAY_SIZE(gamepad_mode_text); i++)
+		count += sysfs_emit_at(buf, count, "%s ", gamepad_mode_text[i]);
+
+	if (count)
+		buf[count - 1] = '\n';
+
+	return count;
+}
+
+static DEVICE_ATTR_RW_NAMED(legacy_abxy, "abxy_swap");
+static DEVICE_ATTR_RW_NAMED(legacy_legion, "legion_swap");
+static DEVICE_ATTR_RO_NAMED(legacy_gamepad_mode, "gamepad_mode");
+static DEVICE_ATTR_RO_NAMED(legacy_gamepad_mode_index, "gamepad_mode_index");
+
 /* Legacy (2023) auto-sleep attributes */
 static ssize_t legacy_auto_sleep_show(struct device *dev,
 				      struct device_attribute *attr, char *buf,
@@ -2732,6 +2883,10 @@ LEGO_LEGACY_VERSION_ATTR(legacy_firmware_mcu, "firmware_version", USB_MCU,
 			 LEGACY_VER_FIRMWARE);
 
 static struct attribute *legacy_mcu_attrs[] = {
+	&dev_attr_legacy_abxy.attr,
+	&dev_attr_legacy_gamepad_mode.attr,
+	&dev_attr_legacy_gamepad_mode_index.attr,
+	&dev_attr_legacy_legion.attr,
 	&dev_attr_legacy_product_mcu.attr,
 	&dev_attr_legacy_protocol_mcu.attr,
 	&dev_attr_legacy_firmware_mcu.attr,
@@ -2883,6 +3038,12 @@ static void hid_go_legacy_cfg_setup(struct go_cfg_drvdata *drvdata)
 				       0x01, dev, CMD_MATCH_DEV,
 				       "auto-sleep time");
 	}
+
+	/* ABXY layout lives in right-pad storage; legion swap in the MCU. */
+	hid_go_legacy_get_warn(drvdata, LEGACY_LAYOUT, 0x01, RIGHT_CONTROLLER,
+			       0, "ABXY layout");
+	hid_go_legacy_get_warn(drvdata, LEGACY_LAYOUT, 0x03, USB_MCU, 0,
+			       "legion swap");
 }
 
 static void cfg_setup(struct work_struct *work)
@@ -3171,6 +3332,20 @@ static int hid_go_probe(struct hid_device *hdev, const struct hid_device_id *id)
 		hid_set_drvdata(hdev, drvdata);
 		drvdata->legacy = legacy;
 		drvdata->hdev = hdev;
+
+		switch (id->product) {
+		case USB_DEVICE_ID_LENOVO_LEGION_GO_XINPUT:
+			drvdata->gp_mode = XINPUT;
+			break;
+		case USB_DEVICE_ID_LENOVO_LEGION_GO_DINPUT:
+		case USB_DEVICE_ID_LENOVO_LEGION_GO_DUAL_DINPUT:
+			drvdata->gp_mode = DINPUT;
+			break;
+		default:
+			drvdata->gp_mode = GAMEPAD_MODE_UNKNOWN;
+			break;
+		}
+
 		mutex_init(&drvdata->cfg_mutex);
 		init_completion(&drvdata->cmd.done);
 		spin_lock_init(&drvdata->cmd.lock);
