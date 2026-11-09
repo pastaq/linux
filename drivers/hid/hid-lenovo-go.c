@@ -50,56 +50,64 @@ struct hid_go_cmd {
 	int result;
 };
 
-static struct hid_go_cfg {
+static struct go_cfg_drvdata {
+	/* Command State */
 	struct delayed_work go_cfg_setup;
 	struct hid_go_cmd cmd;
 	struct led_classdev *led_cdev;
 	struct hid_device *hdev;
 	struct mutex cfg_mutex; /*ensure single synchronous output report*/
+
+	/* Gamepad Variables */
 	u8 fps_mode;
+	u8 gp_mode;
 	u8 gp_left_auto_sleep_time;
 	u8 gp_left_gyro_cal_status;
 	u8 gp_left_joy_cal_status;
 	u8 gp_left_notify_en;
 	u8 gp_left_rumble_mode;
 	u8 gp_left_trigg_cal_status;
-	u32 gp_left_version_firmware;
-	u8 gp_left_version_gen;
-	u32 gp_left_version_hardware;
-	u32 gp_left_version_product;
-	u32 gp_left_version_protocol;
-	u8 gp_mode;
 	u8 gp_right_auto_sleep_time;
 	u8 gp_right_gyro_cal_status;
 	u8 gp_right_joy_cal_status;
 	u8 gp_right_notify_en;
 	u8 gp_right_rumble_mode;
 	u8 gp_right_trigg_cal_status;
-	u32 gp_right_version_firmware;
-	u8 gp_right_version_gen;
-	u32 gp_right_version_hardware;
-	u32 gp_right_version_product;
-	u32 gp_right_version_protocol;
 	u8 gp_rumble_intensity;
 	u8 imu_left_bypass_en;
 	u8 imu_left_sensor_en;
 	u8 imu_right_bypass_en;
 	u8 imu_right_sensor_en;
-	u32 mcu_version_firmware;
-	u8 mcu_version_gen;
-	u32 mcu_version_hardware;
-	u32 mcu_version_product;
-	u32 mcu_version_protocol;
 	u32 mouse_dpi;
 	u8 os_mode;
+	u8 tp_en;
+	u8 tp_vibration_en;
+	u8 tp_vibration_intensity;
+
+	/* RGB Variables */
+	struct led_classdev *led_cdev;
 	u8 rgb_effect;
 	u8 rgb_en;
 	u8 rgb_mode;
 	u8 rgb_profile;
 	u8 rgb_speed;
-	u8 tp_en;
-	u8 tp_vibration_en;
-	u8 tp_vibration_intensity;
+
+	/* Version Data */
+	u32 gp_left_version_firmware;
+	u8 gp_left_version_gen;
+	u32 gp_left_version_hardware;
+	u32 gp_left_version_product;
+	u32 gp_left_version_protocol;
+	u32 gp_right_version_firmware;
+	u8 gp_right_version_gen;
+	u32 gp_right_version_hardware;
+	u32 gp_right_version_product;
+	u32 gp_right_version_protocol;
+	u32 mcu_version_firmware;
+	u8 mcu_version_gen;
+	u32 mcu_version_hardware;
+	u32 mcu_version_product;
+	u32 mcu_version_protocol;
 	u32 tx_dongle_version_firmware;
 	u8 tx_dongle_version_gen;
 	u32 tx_dongle_version_hardware;
