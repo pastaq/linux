@@ -86,6 +86,7 @@ struct go_cfg_drvdata {
 	struct hid_device *hdev;
 	struct mutex cfg_mutex; /*ensure single synchronous output report*/
 	bool legacy;
+	unsigned long legacy_features;
 
 	/* Gamepad Variables */
 	u8 fps_mode;
@@ -898,6 +899,35 @@ static void hid_go_legacy_get_warn(struct go_cfg_drvdata *drvdata, u8 id,
 			what, dev, ret);
 }
 
+/*
+ * Tracks which legacy features have been initialized from the device so a
+ * failed setup query surfaces as an error instead of a stale value.
+ */
+enum legacy_feature {
+	LFEAT_AUTO_SLEEP_LEFT,
+	LFEAT_AUTO_SLEEP_RIGHT,
+};
+
+static int hid_go_legacy_auto_sleep_event(struct go_cfg_drvdata *drvdata,
+					  struct command_report *cmd_rep)
+{
+	if (cmd_rep->id < 6)
+		return -EBADMSG;
+
+	switch (cmd_rep->device_type) {
+	case LEFT_CONTROLLER:
+		drvdata->gp_left_auto_sleep_time = cmd_rep->data[0];
+		set_bit(LFEAT_AUTO_SLEEP_LEFT, &drvdata->legacy_features);
+		return 0;
+	case RIGHT_CONTROLLER:
+		drvdata->gp_right_auto_sleep_time = cmd_rep->data[0];
+		set_bit(LFEAT_AUTO_SLEEP_RIGHT, &drvdata->legacy_features);
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
 enum legacy_version_index {
 	LEGACY_VER_PRODUCT,
 	LEGACY_VER_PROTOCOL,
@@ -956,6 +986,8 @@ static int hid_go_legacy_raw_event(struct go_cfg_drvdata *drvdata,
 	case LEGACY_EVT_DEVICE_STATE:
 		/* Inbound events gain handlers with their feature patches. */
 		return 0;
+	case LEGACY_GET_AUTO_SLEEP_TIME:
+		return hid_go_legacy_auto_sleep_event(drvdata, cmd_rep);
 	case LEGACY_VERSION:
 		return hid_go_legacy_version_event(drvdata, cmd_rep);
 	default:
@@ -2573,6 +2605,98 @@ static const struct attribute_group touchpad_attr_group = {
 	.attrs = touchpad_attrs,
 };
 
+/* Legacy (2023) auto-sleep attributes */
+static ssize_t legacy_auto_sleep_show(struct device *dev,
+				      struct device_attribute *attr, char *buf,
+				      enum dev_type device_type)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	enum legacy_feature feat;
+	u8 dev_byte = device_type;
+	int ret;
+
+	if (device_type == LEFT_CONTROLLER)
+		feat = LFEAT_AUTO_SLEEP_LEFT;
+	else
+		feat = LFEAT_AUTO_SLEEP_RIGHT;
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_GET_AUTO_SLEEP_TIME,
+				    0x01, &dev_byte, sizeof(dev_byte),
+				    device_type, CMD_MATCH_DEV);
+	if (ret)
+		return ret;
+
+	if (!test_bit(feat, &drvdata->legacy_features))
+		return -ENODEV;
+
+	if (device_type == LEFT_CONTROLLER)
+		return sysfs_emit(buf, "%u\n", drvdata->gp_left_auto_sleep_time);
+
+	return sysfs_emit(buf, "%u\n", drvdata->gp_right_auto_sleep_time);
+}
+
+static ssize_t legacy_auto_sleep_store(struct device *dev,
+				       struct device_attribute *attr,
+				       const char *buf, size_t count,
+				       enum dev_type device_type)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 content[2] = { device_type };
+	int ret;
+
+	ret = kstrtou8(buf, 10, &content[1]);
+	if (ret)
+		return ret;
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_SET_AUTO_SLEEP_TIME,
+				    0x01, content, sizeof(content), 0, 0);
+	if (ret)
+		return ret;
+
+	if (device_type == LEFT_CONTROLLER)
+		drvdata->gp_left_auto_sleep_time = content[1];
+	else
+		drvdata->gp_right_auto_sleep_time = content[1];
+
+	return count;
+}
+
+static ssize_t legacy_auto_sleep_left_range_show(struct device *dev,
+						 struct device_attribute *attr,
+						 char *buf)
+{
+	return sysfs_emit(buf, "0-255\n");
+}
+
+static ssize_t legacy_auto_sleep_right_range_show(struct device *dev,
+						  struct device_attribute *attr,
+						  char *buf)
+{
+	return sysfs_emit(buf, "0-255\n");
+}
+
+#define LEGO_LEGACY_AUTO_SLEEP_ATTR(_name, _dtype)                    \
+	static ssize_t _name##_show(struct device *dev,                \
+				    struct device_attribute *attr, char *buf) \
+	{                                                              \
+		return legacy_auto_sleep_show(dev, attr, buf, _dtype);   \
+	}                                                              \
+	static ssize_t _name##_store(struct device *dev,               \
+				     struct device_attribute *attr,      \
+				     const char *buf, size_t count)      \
+	{                                                              \
+		return legacy_auto_sleep_store(dev, attr, buf, count,     \
+					       _dtype);                   \
+	}                                                              \
+	static DEVICE_ATTR_RW_NAMED(_name, "auto_sleep_time")
+
+LEGO_LEGACY_AUTO_SLEEP_ATTR(legacy_auto_sleep_left, LEFT_CONTROLLER);
+LEGO_LEGACY_AUTO_SLEEP_ATTR(legacy_auto_sleep_right, RIGHT_CONTROLLER);
+static DEVICE_ATTR_RO_NAMED(legacy_auto_sleep_left_range,
+			    "auto_sleep_time_range");
+static DEVICE_ATTR_RO_NAMED(legacy_auto_sleep_right_range,
+			    "auto_sleep_time_range");
+
 /* Legacy (2023) version attributes */
 static ssize_t legacy_version_show(struct device *dev,
 				   struct device_attribute *attr, char *buf,
@@ -2645,6 +2769,8 @@ LEGO_LEGACY_VERSION_ATTR(legacy_firmware_left, "firmware_version",
 			 LEFT_CONTROLLER, LEGACY_VER_FIRMWARE);
 
 static struct attribute *legacy_left_gamepad_attrs[] = {
+	&dev_attr_legacy_auto_sleep_left.attr,
+	&dev_attr_legacy_auto_sleep_left_range.attr,
 	&dev_attr_legacy_product_left.attr,
 	&dev_attr_legacy_protocol_left.attr,
 	&dev_attr_legacy_firmware_left.attr,
@@ -2664,6 +2790,8 @@ LEGO_LEGACY_VERSION_ATTR(legacy_firmware_right, "firmware_version",
 			 RIGHT_CONTROLLER, LEGACY_VER_FIRMWARE);
 
 static struct attribute *legacy_right_gamepad_attrs[] = {
+	&dev_attr_legacy_auto_sleep_right.attr,
+	&dev_attr_legacy_auto_sleep_right_range.attr,
 	&dev_attr_legacy_product_right.attr,
 	&dev_attr_legacy_protocol_right.attr,
 	&dev_attr_legacy_firmware_right.attr,
@@ -2749,6 +2877,12 @@ static void hid_go_legacy_cfg_setup(struct go_cfg_drvdata *drvdata)
 	for (dev = USB_MCU; dev <= RIGHT_CONTROLLER; dev++)
 		hid_go_legacy_get_warn(drvdata, LEGACY_VERSION, 0x01, dev,
 				       CMD_MATCH_DEV, "version");
+
+	for (dev = LEFT_CONTROLLER; dev <= RIGHT_CONTROLLER; dev++) {
+		hid_go_legacy_get_warn(drvdata, LEGACY_GET_AUTO_SLEEP_TIME,
+				       0x01, dev, CMD_MATCH_DEV,
+				       "auto-sleep time");
+	}
 }
 
 static void cfg_setup(struct work_struct *work)
