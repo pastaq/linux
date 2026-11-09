@@ -2600,12 +2600,7 @@ static int hid_go_cfg_probe(struct hid_device *hdev,
 			    const struct hid_device_id *_id)
 {
 	struct go_cfg_drvdata *drvdata = hid_get_drvdata(hdev);
-	unsigned char *buf;
 	int ret;
-
-	buf = devm_kzalloc(&hdev->dev, GO_PACKET_SIZE, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
 
 	/* Device is hardwired and name is guaranteed to be unique */
 	drvdata->led_mc.led_cdev.name = "go:rgb:joystick_rings";
