@@ -103,6 +103,8 @@ struct go_cfg_drvdata {
 	u8 legacy_touchpad;
 	u8 legacy_trigg_dz[RIGHT_CONTROLLER + 1];
 	u8 legacy_trigg_margin[RIGHT_CONTROLLER + 1];
+	u8 legacy_cal_mode;
+	u8 legacy_cal_state[RIGHT_CONTROLLER + 1];
 	u8 gp_left_auto_sleep_time;
 	u8 gp_left_gyro_cal_status;
 	u8 gp_left_joy_cal_status;
@@ -936,7 +938,45 @@ enum legacy_feature {
 	LFEAT_RGB_QUICK,
 	LFEAT_TRIGG_DZ_LEFT,
 	LFEAT_TRIGG_DZ_RIGHT,
+	LFEAT_CAL_LEFT,
+	LFEAT_CAL_RIGHT,
 };
+
+static const char *const legacy_cal_state_text[] = {
+	[0] = "idle",
+	[1] = "calibrating",
+};
+
+static const char *const legacy_cal_mode_text[] = {
+	"stick_and_trigger",
+	"stick",
+	"trigger",
+};
+
+static int hid_go_legacy_cal_done_event(struct go_cfg_drvdata *drvdata,
+					struct command_report *cmd_rep
+					__maybe_unused)
+{
+	int dev;
+
+	for (dev = LEFT_CONTROLLER; dev <= RIGHT_CONTROLLER; dev++) {
+		if (!test_bit(dev == LEFT_CONTROLLER ? LFEAT_CAL_LEFT :
+					      LFEAT_CAL_RIGHT,
+			      &drvdata->legacy_features))
+			continue;
+
+		drvdata->legacy_cal_state[dev] = 0;
+	}
+
+	drvdata->legacy_cal_mode = 0;
+
+	sysfs_notify(&drvdata->hdev->dev.kobj, "left_gamepad",
+		     "calibrate_stick");
+	sysfs_notify(&drvdata->hdev->dev.kobj, "right_gamepad",
+		     "calibrate_stick");
+
+	return 0;
+}
 
 static int hid_go_legacy_trigg_dz_event(struct go_cfg_drvdata *drvdata,
 					struct command_report *cmd_rep)
@@ -1196,8 +1236,9 @@ static int hid_go_legacy_raw_event(struct go_cfg_drvdata *drvdata,
 				   struct command_report *cmd_rep)
 {
 	switch (cmd_rep->cmd) {
-	case LEGACY_EVT_GYRO_CAL_DONE:
 	case LEGACY_EVT_CAL_DONE:
+		return hid_go_legacy_cal_done_event(drvdata, cmd_rep);
+	case LEGACY_EVT_GYRO_CAL_DONE:
 	case LEGACY_EVT_DEVICE_STATE:
 		/* Inbound events gain handlers with their feature patches. */
 		return 0;
@@ -3029,6 +3070,91 @@ static const struct attribute_group legacy_touchpad_attr_group = {
 	.attrs = legacy_touchpad_attrs,
 };
 
+/* Legacy (2023) stick calibration attribute (three-state flow) */
+static ssize_t legacy_calibrate_stick_show(struct device *dev,
+					   struct device_attribute *attr,
+					   char *buf, enum dev_type device_type)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 state = drvdata->legacy_cal_state[device_type];
+
+	if (!test_bit(device_type == LEFT_CONTROLLER ? LFEAT_CAL_LEFT :
+						      LFEAT_CAL_RIGHT,
+		      &drvdata->legacy_features))
+		return -ENODEV;
+
+	if (state >= ARRAY_SIZE(legacy_cal_state_text))
+		return -ENODEV;
+
+	return sysfs_emit(buf, "%s\n", legacy_cal_state_text[state]);
+}
+
+static ssize_t legacy_calibrate_stick_store(struct device *dev,
+					    struct device_attribute *attr,
+					    const char *buf, size_t count,
+					    enum dev_type device_type)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 content[1] = { device_type };
+	const char *group;
+	u8 command_id, sub_cmd;
+	int ret;
+
+	ret = sysfs_match_string(legacy_cal_mode_text, buf);
+	if (ret >= 0) {
+		command_id = LEGACY_CAL;
+		sub_cmd = ret + 1;
+	} else if (sysfs_streq(buf, "stop")) {
+		command_id = LEGACY_CAL_STOP;
+		sub_cmd = drvdata->legacy_cal_mode ? drvdata->legacy_cal_mode : 1;
+	} else {
+		return -EINVAL;
+	}
+
+	/* The MCU answers with status 01 when accepted; fail codes map to errno. */
+	ret = hid_go_legacy_request(drvdata->hdev, command_id, sub_cmd,
+				    content, sizeof(content), device_type,
+				    CMD_MATCH_DEV);
+	if (ret)
+		return ret;
+
+	if (command_id == LEGACY_CAL) {
+		drvdata->legacy_cal_mode = sub_cmd;
+		drvdata->legacy_cal_state[device_type] = 1;
+	} else {
+		drvdata->legacy_cal_state[device_type] = 0;
+	}
+
+	set_bit(device_type == LEFT_CONTROLLER ? LFEAT_CAL_LEFT :
+						LFEAT_CAL_RIGHT,
+			&drvdata->legacy_features);
+
+	group = device_type == LEFT_CONTROLLER ? "left_gamepad" : "right_gamepad";
+	sysfs_notify(&drvdata->hdev->dev.kobj, group, "calibrate_stick");
+
+	return count;
+}
+
+#define LEGO_LEGACY_CAL_ATTR(_name, _attrname, _dtype)                    \
+	static ssize_t _name##_show(struct device *dev,                     \
+				    struct device_attribute *attr, char *buf)   \
+	{                                                                  \
+		return legacy_calibrate_stick_show(dev, attr, buf, _dtype);     \
+	}                                                                  \
+	static ssize_t _name##_store(struct device *dev,                    \
+				     struct device_attribute *attr,           \
+				     const char *buf, size_t count)           \
+	{                                                                  \
+		return legacy_calibrate_stick_store(dev, attr, buf, count,      \
+						    _dtype);                     \
+	}                                                                  \
+	static DEVICE_ATTR_RW_NAMED(_name, _attrname)
+
+LEGO_LEGACY_CAL_ATTR(legacy_calibrate_stick_left, "calibrate_stick",
+		     LEFT_CONTROLLER);
+LEGO_LEGACY_CAL_ATTR(legacy_calibrate_stick_right, "calibrate_stick",
+		     RIGHT_CONTROLLER);
+
 /* Legacy (2023) trigger deadzone attributes */
 static ssize_t legacy_trigg_show(struct device *dev,
 				 struct device_attribute *attr, char *buf,
@@ -3731,6 +3857,7 @@ static struct attribute *legacy_left_gamepad_attrs[] = {
 	&dev_attr_legacy_gyro_left.attr,
 	&dev_attr_legacy_product_left.attr,
 	&dev_attr_legacy_sensor_left.attr,
+	&dev_attr_legacy_calibrate_stick_left.attr,
 	&dev_attr_legacy_trigg_dz_left.attr,
 	&dev_attr_legacy_trigg_margin_left.attr,
 	&dev_attr_legacy_protocol_left.attr,
@@ -3756,6 +3883,7 @@ static struct attribute *legacy_right_gamepad_attrs[] = {
 	&dev_attr_legacy_gyro_right.attr,
 	&dev_attr_legacy_product_right.attr,
 	&dev_attr_legacy_sensor_right.attr,
+	&dev_attr_legacy_calibrate_stick_right.attr,
 	&dev_attr_legacy_trigg_dz_right.attr,
 	&dev_attr_legacy_trigg_margin_right.attr,
 	&dev_attr_legacy_protocol_right.attr,
