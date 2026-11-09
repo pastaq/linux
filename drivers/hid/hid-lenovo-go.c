@@ -92,7 +92,9 @@ struct go_cfg_drvdata {
 	u8 fps_mode;
 	u8 gp_mode;
 	u8 legacy_abxy_mode;
+	u8 legacy_gyro_status[RIGHT_CONTROLLER + 1];
 	u8 legacy_legion_mode;
+	u8 legacy_sensor_data[RIGHT_CONTROLLER + 1];
 	u8 gp_left_auto_sleep_time;
 	u8 gp_left_gyro_cal_status;
 	u8 gp_left_joy_cal_status;
@@ -912,7 +914,40 @@ enum legacy_feature {
 	LFEAT_AUTO_SLEEP_RIGHT,
 	LFEAT_ABXY,
 	LFEAT_LEGION,
+	LFEAT_GYRO_LEFT,
+	LFEAT_GYRO_RIGHT,
+	LFEAT_SENSOR_DATA_LEFT,
+	LFEAT_SENSOR_DATA_RIGHT,
 };
+
+static int hid_go_legacy_gyro_event(struct go_cfg_drvdata *drvdata,
+				    struct command_report *cmd_rep)
+{
+	u8 dev = cmd_rep->device_type;
+
+	if (cmd_rep->id < 6)
+		return -EBADMSG;
+
+	if (dev < LEFT_CONTROLLER || dev > RIGHT_CONTROLLER)
+		return hid_go_legacy_ack(cmd_rep);
+
+	switch (cmd_rep->sub_cmd) {
+	case 0x01:
+		drvdata->legacy_gyro_status[dev] = cmd_rep->data[0];
+		set_bit(dev == LEFT_CONTROLLER ? LFEAT_GYRO_LEFT :
+					      LFEAT_GYRO_RIGHT,
+				&drvdata->legacy_features);
+		return 0;
+	case 0x08:
+		drvdata->legacy_sensor_data[dev] = cmd_rep->data[0];
+		set_bit(dev == LEFT_CONTROLLER ? LFEAT_SENSOR_DATA_LEFT :
+					      LFEAT_SENSOR_DATA_RIGHT,
+				&drvdata->legacy_features);
+		return 0;
+	default:
+		return hid_go_legacy_ack(cmd_rep); /* SET acks */
+	}
+}
 
 static int hid_go_legacy_layout_event(struct go_cfg_drvdata *drvdata,
 				      struct command_report *cmd_rep)
@@ -1014,6 +1049,8 @@ static int hid_go_legacy_raw_event(struct go_cfg_drvdata *drvdata,
 		return 0;
 	case LEGACY_GET_AUTO_SLEEP_TIME:
 		return hid_go_legacy_auto_sleep_event(drvdata, cmd_rep);
+	case LEGACY_GYRO:
+		return hid_go_legacy_gyro_event(drvdata, cmd_rep);
 	case LEGACY_LAYOUT:
 		return hid_go_legacy_layout_event(drvdata, cmd_rep);
 	case LEGACY_VERSION:
@@ -2633,6 +2670,153 @@ static const struct attribute_group touchpad_attr_group = {
 	.attrs = touchpad_attrs,
 };
 
+/* Legacy (2023) gyro attributes */
+static ssize_t legacy_bool_show(struct go_cfg_drvdata *drvdata, char *buf,
+				enum legacy_feature feat, u8 val, u8 on)
+{
+	if (!test_bit(feat, &drvdata->legacy_features))
+		return -ENODEV;
+
+	if (val == on)
+		return sysfs_emit(buf, "%s\n", enabled_status_text[FEATURE_ENABLED]);
+
+	if (val == on - 1)
+		return sysfs_emit(buf, "%s\n", enabled_status_text[FEATURE_DISABLED]);
+
+	return -ENODEV;
+}
+
+static int legacy_bool_parse(const char *buf, u8 on, u8 *out)
+{
+	int ret = sysfs_match_string(enabled_status_text, buf);
+
+	if (ret < 0)
+		return ret;
+
+	if (ret == FEATURE_UNKNOWN)
+		return -EINVAL;
+
+	*out = ret == FEATURE_ENABLED ? on : on - 1;
+	return 0;
+}
+
+static ssize_t legacy_gyro_show(struct device *dev,
+				struct device_attribute *attr, char *buf,
+				enum dev_type device_type)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 dev_byte = device_type;
+	enum legacy_feature feat;
+	int ret;
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_GYRO, 0x01, &dev_byte,
+				    sizeof(dev_byte), device_type, CMD_MATCH_DEV);
+	if (ret)
+		return ret;
+
+	feat = device_type == LEFT_CONTROLLER ? LFEAT_GYRO_LEFT :
+					       LFEAT_GYRO_RIGHT;
+
+	return legacy_bool_show(drvdata, buf, feat,
+				drvdata->legacy_gyro_status[device_type], 1);
+}
+
+static ssize_t legacy_gyro_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count,
+				 enum dev_type device_type)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 content[2] = { device_type };
+	int ret;
+
+	ret = legacy_bool_parse(buf, 1, &content[1]);
+	if (ret)
+		return ret;
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_GYRO, 0x02, content,
+				    sizeof(content), 0, 0);
+	if (ret)
+		return ret;
+
+	drvdata->legacy_gyro_status[device_type] = content[1];
+	set_bit(device_type == LEFT_CONTROLLER ? LFEAT_GYRO_LEFT :
+						LFEAT_GYRO_RIGHT,
+			&drvdata->legacy_features);
+
+	return count;
+}
+
+static ssize_t legacy_sensor_data_show(struct device *dev,
+				       struct device_attribute *attr, char *buf,
+				       enum dev_type device_type)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 dev_byte = device_type;
+	enum legacy_feature feat;
+	int ret;
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_GYRO, 0x08, &dev_byte,
+				    sizeof(dev_byte), device_type, CMD_MATCH_DEV);
+	if (ret)
+		return ret;
+
+	feat = device_type == LEFT_CONTROLLER ? LFEAT_SENSOR_DATA_LEFT :
+					       LFEAT_SENSOR_DATA_RIGHT;
+
+	return legacy_bool_show(drvdata, buf, feat,
+				drvdata->legacy_sensor_data[device_type], 2);
+}
+
+static ssize_t legacy_sensor_data_store(struct device *dev,
+					struct device_attribute *attr,
+					const char *buf, size_t count,
+					enum dev_type device_type)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 content[2] = { device_type };
+	int ret;
+
+	ret = legacy_bool_parse(buf, 2, &content[1]);
+	if (ret)
+		return ret;
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_GYRO, 0x07, content,
+				    sizeof(content), 0, 0);
+	if (ret)
+		return ret;
+
+	drvdata->legacy_sensor_data[device_type] = content[1];
+	set_bit(device_type == LEFT_CONTROLLER ? LFEAT_SENSOR_DATA_LEFT :
+						LFEAT_SENSOR_DATA_RIGHT,
+			&drvdata->legacy_features);
+
+	return count;
+}
+
+#define LEGO_LEGACY_GYRO_ATTR(_name, _attrname, _dtype, _fn)              \
+	static ssize_t _name##_show(struct device *dev,                    \
+				    struct device_attribute *attr, char *buf)    \
+	{                                                                   \
+		return _fn##_show(dev, attr, buf, _dtype);                     \
+	}                                                                   \
+	static ssize_t _name##_store(struct device *dev,                     \
+				     struct device_attribute *attr,            \
+				     const char *buf, size_t count)            \
+	{                                                                   \
+		return _fn##_store(dev, attr, buf, count, _dtype);             \
+	}                                                                   \
+	static DEVICE_ATTR_RW_NAMED(_name, _attrname)
+
+LEGO_LEGACY_GYRO_ATTR(legacy_gyro_left, "imu_enabled", LEFT_CONTROLLER,
+		      legacy_gyro);
+LEGO_LEGACY_GYRO_ATTR(legacy_gyro_right, "imu_enabled", RIGHT_CONTROLLER,
+		      legacy_gyro);
+LEGO_LEGACY_GYRO_ATTR(legacy_sensor_left, "sensor_data", LEFT_CONTROLLER,
+		      legacy_sensor_data);
+LEGO_LEGACY_GYRO_ATTR(legacy_sensor_right, "sensor_data", RIGHT_CONTROLLER,
+		      legacy_sensor_data);
+
 /* Legacy (2023) layout and mode attributes */
 static ssize_t legacy_swap_show(struct go_cfg_drvdata *drvdata, char *buf,
 				enum legacy_feature feat, u8 mode)
@@ -2926,7 +3110,9 @@ LEGO_LEGACY_VERSION_ATTR(legacy_firmware_left, "firmware_version",
 static struct attribute *legacy_left_gamepad_attrs[] = {
 	&dev_attr_legacy_auto_sleep_left.attr,
 	&dev_attr_legacy_auto_sleep_left_range.attr,
+	&dev_attr_legacy_gyro_left.attr,
 	&dev_attr_legacy_product_left.attr,
+	&dev_attr_legacy_sensor_left.attr,
 	&dev_attr_legacy_protocol_left.attr,
 	&dev_attr_legacy_firmware_left.attr,
 	NULL,
@@ -2947,7 +3133,9 @@ LEGO_LEGACY_VERSION_ATTR(legacy_firmware_right, "firmware_version",
 static struct attribute *legacy_right_gamepad_attrs[] = {
 	&dev_attr_legacy_auto_sleep_right.attr,
 	&dev_attr_legacy_auto_sleep_right_range.attr,
+	&dev_attr_legacy_gyro_right.attr,
 	&dev_attr_legacy_product_right.attr,
+	&dev_attr_legacy_sensor_right.attr,
 	&dev_attr_legacy_protocol_right.attr,
 	&dev_attr_legacy_firmware_right.attr,
 	NULL,
@@ -3037,6 +3225,12 @@ static void hid_go_legacy_cfg_setup(struct go_cfg_drvdata *drvdata)
 		hid_go_legacy_get_warn(drvdata, LEGACY_GET_AUTO_SLEEP_TIME,
 				       0x01, dev, CMD_MATCH_DEV,
 				       "auto-sleep time");
+
+		hid_go_legacy_get_warn(drvdata, LEGACY_GYRO, 0x01, dev,
+				       CMD_MATCH_DEV, "gyro status");
+
+		hid_go_legacy_get_warn(drvdata, LEGACY_GYRO, 0x08, dev,
+				       CMD_MATCH_DEV, "gyro sensor data");
 	}
 
 	/* ABXY layout lives in right-pad storage; legion swap in the MCU. */
