@@ -101,6 +101,8 @@ struct go_cfg_drvdata {
 	u8 legacy_legion_mode;
 	u8 legacy_sensor_data[RIGHT_CONTROLLER + 1];
 	u8 legacy_touchpad;
+	u8 legacy_trigg_dz[RIGHT_CONTROLLER + 1];
+	u8 legacy_trigg_margin[RIGHT_CONTROLLER + 1];
 	u8 gp_left_auto_sleep_time;
 	u8 gp_left_gyro_cal_status;
 	u8 gp_left_joy_cal_status;
@@ -932,7 +934,32 @@ enum legacy_feature {
 	LFEAT_RGB_QUICK_EN,
 	LFEAT_RGB_PROFILE,
 	LFEAT_RGB_QUICK,
+	LFEAT_TRIGG_DZ_LEFT,
+	LFEAT_TRIGG_DZ_RIGHT,
 };
+
+static int hid_go_legacy_trigg_dz_event(struct go_cfg_drvdata *drvdata,
+					struct command_report *cmd_rep)
+{
+	u8 dev = cmd_rep->device_type;
+
+	if (cmd_rep->sub_cmd != 0x02)
+		return hid_go_legacy_ack(cmd_rep);
+
+	if (cmd_rep->id < 7)
+		return -EBADMSG;
+
+	if (dev < LEFT_CONTROLLER || dev > RIGHT_CONTROLLER)
+		return -EINVAL;
+
+	drvdata->legacy_trigg_dz[dev] = cmd_rep->data[0];
+	drvdata->legacy_trigg_margin[dev] = cmd_rep->data[1];
+	set_bit(dev == LEFT_CONTROLLER ? LFEAT_TRIGG_DZ_LEFT :
+				      LFEAT_TRIGG_DZ_RIGHT,
+			&drvdata->legacy_features);
+
+	return 0;
+}
 
 static int hid_go_legacy_rgb_enable_event(struct go_cfg_drvdata *drvdata,
 					  struct command_report *cmd_rep)
@@ -1182,6 +1209,8 @@ static int hid_go_legacy_raw_event(struct go_cfg_drvdata *drvdata,
 		return hid_go_legacy_gyro_event(drvdata, cmd_rep);
 	case LEGACY_TOUCHPAD:
 		return hid_go_legacy_touchpad_event(drvdata, cmd_rep);
+	case LEGACY_TRIGGER_DZ:
+		return hid_go_legacy_trigg_dz_event(drvdata, cmd_rep);
 	case LEGACY_LAYOUT:
 		return hid_go_legacy_layout_event(drvdata, cmd_rep);
 	case LEGACY_RGB_ENABLE:
@@ -3000,6 +3029,91 @@ static const struct attribute_group legacy_touchpad_attr_group = {
 	.attrs = legacy_touchpad_attrs,
 };
 
+/* Legacy (2023) trigger deadzone attributes */
+static ssize_t legacy_trigg_show(struct device *dev,
+				 struct device_attribute *attr, char *buf,
+				 enum dev_type device_type, bool margin)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 dev_byte = device_type;
+	enum legacy_feature feat;
+	int ret;
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_TRIGGER_DZ, 0x02,
+				    &dev_byte, sizeof(dev_byte), device_type,
+				    CMD_MATCH_DEV);
+	if (ret)
+		return ret;
+
+	feat = device_type == LEFT_CONTROLLER ? LFEAT_TRIGG_DZ_LEFT :
+					       LFEAT_TRIGG_DZ_RIGHT;
+
+	if (!test_bit(feat, &drvdata->legacy_features))
+		return -ENODEV;
+
+	if (margin)
+		return sysfs_emit(buf, "%u\n",
+				  drvdata->legacy_trigg_margin[device_type]);
+
+	return sysfs_emit(buf, "%u\n", drvdata->legacy_trigg_dz[device_type]);
+}
+
+static ssize_t legacy_trigg_store(struct device *dev,
+				struct device_attribute *attr,
+				const char *buf, size_t count,
+				enum dev_type device_type, bool margin)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 content[3] = { device_type };
+	int ret;
+
+	if (!test_bit(device_type == LEFT_CONTROLLER ? LFEAT_TRIGG_DZ_LEFT :
+					      LFEAT_TRIGG_DZ_RIGHT,
+		      &drvdata->legacy_features))
+		return -ENODEV;
+
+	content[1] = drvdata->legacy_trigg_dz[device_type];
+	content[2] = drvdata->legacy_trigg_margin[device_type];
+
+	ret = kstrtou8(buf, 10, margin ? &content[2] : &content[1]);
+	if (ret)
+		return ret;
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_TRIGGER_DZ, 0x01,
+				    content, sizeof(content), 0, 0);
+	if (ret)
+		return ret;
+
+	drvdata->legacy_trigg_dz[device_type] = content[1];
+	drvdata->legacy_trigg_margin[device_type] = content[2];
+
+	return count;
+}
+
+#define LEGO_LEGACY_TRIGG_ATTR(_name, _attrname, _dtype, _margin)           \
+	static ssize_t _name##_show(struct device *dev,                      \
+				    struct device_attribute *attr, char *buf)    \
+	{                                                                   \
+		return legacy_trigg_show(dev, attr, buf, _dtype, _margin);       \
+	}                                                                   \
+	static ssize_t _name##_store(struct device *dev,                     \
+				     struct device_attribute *attr,            \
+				     const char *buf, size_t count)            \
+	{                                                                   \
+		return legacy_trigg_store(dev, attr, buf, count, _dtype,         \
+					   _margin);                              \
+	}                                                                   \
+	static DEVICE_ATTR_RW_NAMED(_name, _attrname)
+
+LEGO_LEGACY_TRIGG_ATTR(legacy_trigg_dz_left, "trigger_deadzone",
+		       LEFT_CONTROLLER, false);
+LEGO_LEGACY_TRIGG_ATTR(legacy_trigg_margin_left, "trigger_deadzone_margin",
+		       LEFT_CONTROLLER, true);
+LEGO_LEGACY_TRIGG_ATTR(legacy_trigg_dz_right, "trigger_deadzone",
+		       RIGHT_CONTROLLER, false);
+LEGO_LEGACY_TRIGG_ATTR(legacy_trigg_margin_right, "trigger_deadzone_margin",
+		       RIGHT_CONTROLLER, true);
+
 /* Legacy (2023) RGB attributes, registered on the LED device */
 static struct go_cfg_drvdata *legacy_led_drvdata(struct device *dev)
 {
@@ -3617,6 +3731,8 @@ static struct attribute *legacy_left_gamepad_attrs[] = {
 	&dev_attr_legacy_gyro_left.attr,
 	&dev_attr_legacy_product_left.attr,
 	&dev_attr_legacy_sensor_left.attr,
+	&dev_attr_legacy_trigg_dz_left.attr,
+	&dev_attr_legacy_trigg_margin_left.attr,
 	&dev_attr_legacy_protocol_left.attr,
 	&dev_attr_legacy_firmware_left.attr,
 	NULL,
@@ -3640,6 +3756,8 @@ static struct attribute *legacy_right_gamepad_attrs[] = {
 	&dev_attr_legacy_gyro_right.attr,
 	&dev_attr_legacy_product_right.attr,
 	&dev_attr_legacy_sensor_right.attr,
+	&dev_attr_legacy_trigg_dz_right.attr,
+	&dev_attr_legacy_trigg_margin_right.attr,
 	&dev_attr_legacy_protocol_right.attr,
 	&dev_attr_legacy_firmware_right.attr,
 	NULL,
@@ -3736,6 +3854,9 @@ static void hid_go_legacy_cfg_setup(struct go_cfg_drvdata *drvdata)
 
 		hid_go_legacy_get_warn(drvdata, LEGACY_GYRO, 0x08, dev,
 				       CMD_MATCH_DEV, "gyro sensor data");
+
+		hid_go_legacy_get_warn(drvdata, LEGACY_TRIGGER_DZ, 0x02, dev,
+				       CMD_MATCH_DEV, "trigger deadzone");
 	}
 
 	dev = LEFT_CONTROLLER;
