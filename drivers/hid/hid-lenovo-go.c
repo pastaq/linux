@@ -94,6 +94,9 @@ struct go_cfg_drvdata {
 	u32 legacy_dpi_current;
 	u32 legacy_dpi_values[4];
 	u8 legacy_abxy_mode;
+	u8 legacy_rgb_en;
+	u8 legacy_rgb_quick_en;
+	u8 legacy_rgb_quick_id;
 	u8 legacy_gyro_status[RIGHT_CONTROLLER + 1];
 	u8 legacy_legion_mode;
 	u8 legacy_sensor_data[RIGHT_CONTROLLER + 1];
@@ -925,7 +928,82 @@ enum legacy_feature {
 	LFEAT_TOUCHPAD,
 	LFEAT_DPI,
 	LFEAT_DPI_LIST,
+	LFEAT_RGB_EN,
+	LFEAT_RGB_QUICK_EN,
+	LFEAT_RGB_PROFILE,
+	LFEAT_RGB_QUICK,
 };
+
+static int hid_go_legacy_rgb_enable_event(struct go_cfg_drvdata *drvdata,
+					  struct command_report *cmd_rep)
+{
+	if (cmd_rep->id < 6)
+		return -EBADMSG;
+
+	switch (cmd_rep->sub_cmd) {
+	case 0x01:
+		drvdata->legacy_rgb_en = cmd_rep->data[0];
+		set_bit(LFEAT_RGB_EN, &drvdata->legacy_features);
+		return 0;
+	case 0x04:
+		drvdata->legacy_rgb_quick_en = cmd_rep->data[0];
+		set_bit(LFEAT_RGB_QUICK_EN, &drvdata->legacy_features);
+		return 0;
+	default:
+		return hid_go_legacy_ack(cmd_rep); /* SET acks */
+	}
+}
+
+static int hid_go_legacy_rgb_profile_event(struct go_cfg_drvdata *drvdata,
+					   struct command_report *cmd_rep)
+{
+	if (cmd_rep->id < 12)
+		return -EBADMSG;
+
+	/* [5..11] = effect, r, g, b, brightness, speed, profile */
+	drvdata->rgb_effect = cmd_rep->data[0];
+	drvdata->led_mc.subled_info[0].intensity = cmd_rep->data[1];
+	drvdata->led_mc.subled_info[1].intensity = cmd_rep->data[2];
+	drvdata->led_mc.subled_info[2].intensity = cmd_rep->data[3];
+	drvdata->led_mc.led_cdev.brightness = cmd_rep->data[4];
+	drvdata->rgb_speed = cmd_rep->data[5];
+	drvdata->rgb_profile = cmd_rep->data[6];
+	set_bit(LFEAT_RGB_PROFILE, &drvdata->legacy_features);
+
+	return 0;
+}
+
+static int hid_go_legacy_rgb_quick_event(struct go_cfg_drvdata *drvdata,
+					 struct command_report *cmd_rep)
+{
+	if (cmd_rep->id < 6)
+		return -EBADMSG;
+
+	switch (cmd_rep->sub_cmd) {
+	case 0x01:
+		drvdata->legacy_rgb_quick_id = cmd_rep->data[0];
+		set_bit(LFEAT_RGB_QUICK, &drvdata->legacy_features);
+		return 0;
+	default:
+		return hid_go_legacy_ack(cmd_rep); /* SET acks */
+	}
+}
+
+/* Content: device, effect, r, g, b, brightness, speed, profile */
+static int legacy_rgb_set_profile(struct go_cfg_drvdata *drvdata, u8 effect,
+				  enum led_brightness brightness)
+{
+	u8 content[8] = { UNSPECIFIED, effect,
+			  drvdata->led_mc.subled_info[0].intensity,
+			  drvdata->led_mc.subled_info[1].intensity,
+			  drvdata->led_mc.subled_info[2].intensity,
+			  brightness,
+			  drvdata->rgb_speed,
+			  drvdata->rgb_profile };
+
+	return hid_go_legacy_request(drvdata->hdev, LEGACY_RGB_SET, 0x01,
+				     content, sizeof(content), 0, 0);
+}
 
 static int hid_go_legacy_dpi_event(struct go_cfg_drvdata *drvdata,
 				   struct command_report *cmd_rep)
@@ -1106,6 +1184,12 @@ static int hid_go_legacy_raw_event(struct go_cfg_drvdata *drvdata,
 		return hid_go_legacy_touchpad_event(drvdata, cmd_rep);
 	case LEGACY_LAYOUT:
 		return hid_go_legacy_layout_event(drvdata, cmd_rep);
+	case LEGACY_RGB_ENABLE:
+		return hid_go_legacy_rgb_enable_event(drvdata, cmd_rep);
+	case LEGACY_RGB_PROFILE:
+		return hid_go_legacy_rgb_profile_event(drvdata, cmd_rep);
+	case LEGACY_RGB_QUICK:
+		return hid_go_legacy_rgb_quick_event(drvdata, cmd_rep);
 	case LEGACY_VERSION:
 		return hid_go_legacy_version_event(drvdata, cmd_rep);
 	default:
@@ -2278,6 +2362,19 @@ static void hid_go_brightness_set(struct led_classdev *led_cdev,
 	enum rgb_config_index index;
 	int ret;
 
+	if (drvdata->legacy) {
+		ret = legacy_rgb_set_profile(drvdata, drvdata->rgb_effect,
+					     brightness);
+		if (ret) {
+			dev_err(led_cdev->dev,
+				"Failed to write legacy RGB profile: %i\n", ret);
+			return;
+		}
+
+		led_cdev->brightness = brightness;
+		return;
+	}
+
 	if (brightness > led_cdev->max_brightness) {
 		dev_err(led_cdev->dev, "Invalid argument\n");
 		return;
@@ -2903,6 +3000,207 @@ static const struct attribute_group legacy_touchpad_attr_group = {
 	.attrs = legacy_touchpad_attrs,
 };
 
+/* Legacy (2023) RGB attributes, registered on the LED device */
+static struct go_cfg_drvdata *legacy_led_drvdata(struct device *dev)
+{
+	struct led_classdev *led_cdev = dev_get_drvdata(dev);
+
+	return container_of(lcdev_to_mccdev(led_cdev), struct go_cfg_drvdata,
+			    led_mc);
+}
+
+static ssize_t legacy_rgb_enabled_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	struct go_cfg_drvdata *drvdata = legacy_led_drvdata(dev);
+
+	return legacy_bool_show(drvdata, buf, LFEAT_RGB_EN,
+				drvdata->legacy_rgb_en, 1);
+}
+
+static ssize_t legacy_rgb_enabled_store(struct device *dev,
+					struct device_attribute *attr,
+					const char *buf, size_t count)
+{
+	struct go_cfg_drvdata *drvdata = legacy_led_drvdata(dev);
+	u8 content[2] = { UNSPECIFIED };
+	int ret;
+
+	ret = legacy_bool_parse(buf, 1, &content[1]);
+	if (ret)
+		return ret;
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_RGB_ENABLE, 0x02,
+				    content, sizeof(content), 0, 0);
+	if (ret)
+		return ret;
+
+	drvdata->legacy_rgb_en = content[1];
+	set_bit(LFEAT_RGB_EN, &drvdata->legacy_features);
+
+	return count;
+}
+
+static ssize_t legacy_rgb_effect_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct go_cfg_drvdata *drvdata = legacy_led_drvdata(dev);
+	u8 effect;
+
+	if (!test_bit(LFEAT_RGB_PROFILE, &drvdata->legacy_features))
+		return -ENODEV;
+
+	/* Legacy effect values are the shared enum indices plus one. */
+	if (drvdata->rgb_effect < 1)
+		return -ENODEV;
+
+	effect = drvdata->rgb_effect - 1;
+	if (effect >= ARRAY_SIZE(rgb_effect_text))
+		return -ENODEV;
+
+	return sysfs_emit(buf, "%s\n", rgb_effect_text[effect]);
+}
+
+static ssize_t legacy_rgb_effect_store(struct device *dev,
+				       struct device_attribute *attr,
+				       const char *buf, size_t count)
+{
+	struct go_cfg_drvdata *drvdata = legacy_led_drvdata(dev);
+	struct led_classdev *led_cdev = dev_get_drvdata(dev);
+	u8 effect;
+	int ret;
+
+	ret = sysfs_match_string(rgb_effect_text, buf);
+	if (ret < 0)
+		return ret;
+
+	effect = ret + 1;
+
+	ret = legacy_rgb_set_profile(drvdata, effect, led_cdev->brightness);
+	if (ret)
+		return ret;
+
+	drvdata->rgb_effect = effect;
+	set_bit(LFEAT_RGB_PROFILE, &drvdata->legacy_features);
+
+	return count;
+}
+
+static ssize_t legacy_rgb_effect_index_show(struct device *dev,
+					    struct device_attribute *attr,
+					    char *buf)
+{
+	ssize_t count = 0;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(rgb_effect_text); i++)
+		count += sysfs_emit_at(buf, count, "%s ", rgb_effect_text[i]);
+
+	if (count)
+		buf[count - 1] = '\n';
+
+	return count;
+}
+
+static ssize_t legacy_rgb_quick_enable_show(struct device *dev,
+					    struct device_attribute *attr,
+					    char *buf)
+{
+	struct go_cfg_drvdata *drvdata = legacy_led_drvdata(dev);
+
+	return legacy_bool_show(drvdata, buf, LFEAT_RGB_QUICK_EN,
+				drvdata->legacy_rgb_quick_en, 1);
+}
+
+static ssize_t legacy_rgb_quick_enable_store(struct device *dev,
+					     struct device_attribute *attr,
+					     const char *buf, size_t count)
+{
+	struct go_cfg_drvdata *drvdata = legacy_led_drvdata(dev);
+	u8 content[2] = { UNSPECIFIED };
+	int ret;
+
+	ret = legacy_bool_parse(buf, 1, &content[1]);
+	if (ret)
+		return ret;
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_RGB_ENABLE, 0x03,
+				    content, sizeof(content), 0, 0);
+	if (ret)
+		return ret;
+
+	drvdata->legacy_rgb_quick_en = content[1];
+	set_bit(LFEAT_RGB_QUICK_EN, &drvdata->legacy_features);
+
+	return count;
+}
+
+static ssize_t legacy_rgb_quick_effect_show(struct device *dev,
+					    struct device_attribute *attr,
+					    char *buf)
+{
+	struct go_cfg_drvdata *drvdata = legacy_led_drvdata(dev);
+
+	if (!test_bit(LFEAT_RGB_QUICK, &drvdata->legacy_features))
+		return -ENODEV;
+
+	return sysfs_emit(buf, "profile %u\n", drvdata->legacy_rgb_quick_id);
+}
+
+static ssize_t legacy_rgb_quick_effect_store(struct device *dev,
+					     struct device_attribute *attr,
+					     const char *buf, size_t count)
+{
+	struct go_cfg_drvdata *drvdata = legacy_led_drvdata(dev);
+	u8 content[2] = { UNSPECIFIED };
+	int ret;
+
+	ret = kstrtou8(buf, 10, &content[1]);
+	if (ret)
+		return ret;
+
+	if (content[1] < 1 || content[1] > 2)
+		return -EINVAL;
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_RGB_QUICK, 0x02,
+				    content, sizeof(content), 0, 0);
+	if (ret)
+		return ret;
+
+	drvdata->legacy_rgb_quick_id = content[1];
+	set_bit(LFEAT_RGB_QUICK, &drvdata->legacy_features);
+
+	return count;
+}
+
+static ssize_t legacy_rgb_quick_effect_index_show(struct device *dev,
+						  struct device_attribute *attr,
+						  char *buf)
+{
+	return sysfs_emit(buf, "1 2\n");
+}
+
+static DEVICE_ATTR_RW_NAMED(legacy_rgb_enabled, "enabled");
+static DEVICE_ATTR_RW_NAMED(legacy_rgb_effect, "effect");
+static DEVICE_ATTR_RO_NAMED(legacy_rgb_effect_index, "effect_index");
+static DEVICE_ATTR_RW_NAMED(legacy_rgb_quick_enable, "quick_enable");
+static DEVICE_ATTR_RW_NAMED(legacy_rgb_quick_effect, "quick_effect");
+static DEVICE_ATTR_RO_NAMED(legacy_rgb_quick_effect_index, "quick_effect_index");
+
+static struct attribute *legacy_rgb_attrs[] = {
+	&dev_attr_legacy_rgb_effect.attr,
+	&dev_attr_legacy_rgb_effect_index.attr,
+	&dev_attr_legacy_rgb_enabled.attr,
+	&dev_attr_legacy_rgb_quick_enable.attr,
+	&dev_attr_legacy_rgb_quick_effect.attr,
+	&dev_attr_legacy_rgb_quick_effect_index.attr,
+	NULL,
+};
+
+static const struct attribute_group legacy_rgb_attr_group = {
+	.attrs = legacy_rgb_attrs,
+};
+
 /* Legacy (2023) gyro attributes */
 static ssize_t legacy_gyro_show(struct device *dev,
 				struct device_attribute *attr, char *buf,
@@ -3441,6 +3739,16 @@ static void hid_go_legacy_cfg_setup(struct go_cfg_drvdata *drvdata)
 	}
 
 	dev = LEFT_CONTROLLER;
+	dev = UNSPECIFIED;
+	hid_go_legacy_get_warn(drvdata, LEGACY_RGB_ENABLE, 0x01, UNSPECIFIED,
+			       0, "RGB enable");
+	hid_go_legacy_get_warn(drvdata, LEGACY_RGB_ENABLE, 0x04, UNSPECIFIED,
+			       0, "RGB quick enable");
+	hid_go_legacy_get_warn(drvdata, LEGACY_RGB_PROFILE, 0x01, UNSPECIFIED,
+			       0, "RGB profile");
+	hid_go_legacy_get_warn(drvdata, LEGACY_RGB_QUICK, 0x01, UNSPECIFIED, 0,
+			       "RGB quick effect");
+
 	hid_go_legacy_get_warn(drvdata, LEGACY_DPI, 0x01, RIGHT_CONTROLLER, 0,
 			       "mouse DPI");
 	hid_go_legacy_get_warn(drvdata, LEGACY_DPI, 0x02, RIGHT_CONTROLLER, 0,
@@ -3460,7 +3768,7 @@ static void cfg_setup(struct work_struct *work)
 {
 	struct go_cfg_drvdata *drvdata = container_of(work, struct go_cfg_drvdata,
 						      go_cfg_setup.work);
-	int ret;
+	int i, ret;
 
 	if (drvdata->legacy) {
 		hid_go_legacy_cfg_setup(drvdata);
@@ -3470,6 +3778,28 @@ static void cfg_setup(struct work_struct *work)
 		if (ret)
 			dev_err(&drvdata->hdev->dev,
 				"Failed to create legacy configuration attributes: %i\n",
+				ret);
+
+		ret = devm_led_classdev_multicolor_register(&drvdata->hdev->dev,
+							    &drvdata->led_mc);
+		if (ret) {
+			dev_err(&drvdata->hdev->dev,
+				"Failed to create RGB device: %i\n", ret);
+			return;
+		}
+
+		/* The legacy colour fields are 8 bits wide. The LED class falls
+		 * back to max_brightness for the per colour maximum, which
+		 * would clamp writes the device accepts.
+		 */
+		for (i = 0; i < drvdata->led_mc.num_colors; i++)
+			drvdata->led_mc.subled_info[i].max_intensity = U8_MAX;
+
+		ret = devm_device_add_group(drvdata->led_mc.led_cdev.dev,
+					    &legacy_rgb_attr_group);
+		if (ret)
+			dev_err(&drvdata->hdev->dev,
+				"Failed to create legacy RGB attributes: %i\n",
 				ret);
 		return;
 	}
