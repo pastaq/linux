@@ -45,6 +45,14 @@ enum go_hw_gen {
 	GO_GEN_LEGACY,
 };
 
+enum dev_type {
+	UNSPECIFIED,
+	USB_MCU,
+	TX_DONGLE,
+	LEFT_CONTROLLER,
+	RIGHT_CONTROLLER,
+};
+
 /*
  * Fields of an armed command a reply must agree with. The legacy protocol
  * identifies replies with a length byte instead of a request id, and some
@@ -114,6 +122,8 @@ struct go_cfg_drvdata {
 	u8 rgb_speed;
 
 	/* Version Data */
+	bool legacy_version_ready[RIGHT_CONTROLLER + 1];
+	u32 legacy_version[RIGHT_CONTROLLER + 1][3];
 	u32 gp_left_version_firmware;
 	u8 gp_left_version_gen;
 	u32 gp_left_version_hardware;
@@ -175,14 +185,6 @@ enum mcu_command_index {
 	SET_RGB_CFG,
 	GET_DEVICE_STATUS = 0xa0,
 
-};
-
-enum dev_type {
-	UNSPECIFIED,
-	USB_MCU,
-	TX_DONGLE,
-	LEFT_CONTROLLER,
-	RIGHT_CONTROLLER,
 };
 
 enum enabled_status_index {
@@ -771,6 +773,10 @@ static int hid_go_set_event_return(struct command_report *cmd_rep)
 	return 0;
 }
 
+static int hid_go_send_wait(struct hid_device *hdev, unsigned char *packet,
+			    u8 id, u8 command, u8 index, enum dev_type device,
+			    unsigned int match, unsigned int timeout_ms);
+
 /*
  * Legacy (2023) Legion Go config protocol. Output frames carry a length
  * byte at [1] counting [1] through the trailing sequence byte, and input
@@ -829,6 +835,102 @@ static int hid_go_legacy_errno(u8 code)
 }
 
 /*
+ * Send a legacy config command and wait for its reply. The device byte is
+ * part of the content for this protocol, so matching defaults to the
+ * command and subID; callers add CMD_MATCH_DEV when the reply echo is
+ * dependable. Replies share the endpoint with the periodic state event and
+ * can be missed, so retry like the vendor stack.
+ */
+static int hid_go_legacy_request(struct hid_device *hdev, u8 id, u8 sub_id,
+				 const u8 *content, size_t len,
+				 u8 arm_device, unsigned int extra_match)
+{
+	unsigned int off = 3 + (sub_id ? 1 : 0);
+
+	unsigned char *dmabuf __free(kfree) = NULL;
+	unsigned int match;
+	int ret, try;
+
+	if (off + len + 1 > GO_PACKET_SIZE)
+		return -EINVAL;
+
+	dmabuf = kzalloc(GO_PACKET_SIZE, GFP_KERNEL);
+	if (!dmabuf)
+		return -ENOMEM;
+
+	dmabuf[0] = GO_OUTPUT_REPORT_ID;
+	dmabuf[1] = off + len;
+	dmabuf[2] = id;
+	if (sub_id)
+		dmabuf[3] = sub_id;
+	if (len)
+		memcpy(dmabuf + off, content, len);
+	dmabuf[off + len] = 0x01;
+
+	match = CMD_MATCH_CMD | (sub_id ? CMD_MATCH_SUB : 0) | extra_match;
+
+	for (try = 0; try < GO_LEGACY_RETRIES; try++) {
+		ret = hid_go_send_wait(hdev, dmabuf, 0, id, sub_id, arm_device,
+				       match, GO_LEGACY_TIMEOUT_MS);
+		if (ret != -ETIMEDOUT)
+			return ret;
+	}
+
+	return ret;
+}
+
+/*
+ * Boot-time state reads are best effort: a failure is logged and the
+ * matching attribute reports -ENODEV until a read succeeds.
+ */
+static void hid_go_legacy_get_warn(struct go_cfg_drvdata *drvdata, u8 id,
+				   u8 sub_id, u8 dev,
+				   unsigned int extra_match,
+				   const char *what)
+{
+	int ret;
+
+	ret = hid_go_legacy_request(drvdata->hdev, id, sub_id, &dev,
+				    sizeof(dev), dev, extra_match);
+	if (ret)
+		dev_err(&drvdata->hdev->dev,
+			"Failed to retrieve legacy %s from device %u: %i\n",
+			what, dev, ret);
+}
+
+enum legacy_version_index {
+	LEGACY_VER_PRODUCT,
+	LEGACY_VER_PROTOCOL,
+	LEGACY_VER_FIRMWARE,
+};
+
+static int hid_go_legacy_version_event(struct go_cfg_drvdata *drvdata,
+				       struct command_report *cmd_rep)
+{
+	u8 dev = cmd_rep->device_type;
+
+	if (cmd_rep->id < 0x15)
+		return -EBADMSG;
+
+	if (dev < USB_MCU || dev > RIGHT_CONTROLLER)
+		return -EINVAL;
+
+	/* Reply layout: [4] echo, [6..8] product LE24, [9..11] protocol
+	 * LE24, [13..16] firmware LE32, [17..20] opaque.
+	 */
+	drvdata->legacy_version[dev][LEGACY_VER_PRODUCT] =
+		get_unaligned_le24(&cmd_rep->data[1]);
+	drvdata->legacy_version[dev][LEGACY_VER_PROTOCOL] =
+		get_unaligned_le24(&cmd_rep->data[4]);
+	drvdata->legacy_version[dev][LEGACY_VER_FIRMWARE] =
+		get_unaligned_le32(&cmd_rep->data[8]);
+	/* Pair with the acquire in the attribute show paths. */
+	smp_store_release(&drvdata->legacy_version_ready[dev], true);
+
+	return 0;
+}
+
+/*
  * Classify a legacy SET ack. A success frame is six bytes with status 0x01
  * at [5]. Fail frames are longer and carry an error code at [len - 1].
  */
@@ -854,6 +956,8 @@ static int hid_go_legacy_raw_event(struct go_cfg_drvdata *drvdata,
 	case LEGACY_EVT_DEVICE_STATE:
 		/* Inbound events gain handlers with their feature patches. */
 		return 0;
+	case LEGACY_VERSION:
+		return hid_go_legacy_version_event(drvdata, cmd_rep);
 	default:
 		return hid_go_legacy_ack(cmd_rep);
 	}
@@ -2469,6 +2573,116 @@ static const struct attribute_group touchpad_attr_group = {
 	.attrs = touchpad_attrs,
 };
 
+/* Legacy (2023) version attributes */
+static ssize_t legacy_version_show(struct device *dev,
+				   struct device_attribute *attr, char *buf,
+				   enum dev_type device_type,
+				   enum legacy_version_index index)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+
+	if (device_type < USB_MCU || device_type > RIGHT_CONTROLLER)
+		return -EINVAL;
+
+	/* Pairs with the release in the version event handler. */
+	if (!smp_load_acquire(&drvdata->legacy_version_ready[device_type]))
+		return -ENODEV;
+
+	return sysfs_emit(buf, "%x\n",
+			  drvdata->legacy_version[device_type][index]);
+}
+
+#define LEGO_LEGACY_VERSION_ATTR(_name, _attrname, _dtype, _vindex)         \
+	static ssize_t _name##_show(struct device *dev,                      \
+				    struct device_attribute *attr, char *buf) \
+	{                                                                    \
+		return legacy_version_show(dev, attr, buf, _dtype, _vindex);  \
+	}                                                                    \
+	static DEVICE_ATTR_RO_NAMED(_name, _attrname)
+
+LEGO_LEGACY_VERSION_ATTR(legacy_product_mcu, "product_version", USB_MCU,
+			 LEGACY_VER_PRODUCT);
+LEGO_LEGACY_VERSION_ATTR(legacy_protocol_mcu, "protocol_version", USB_MCU,
+			 LEGACY_VER_PROTOCOL);
+LEGO_LEGACY_VERSION_ATTR(legacy_firmware_mcu, "firmware_version", USB_MCU,
+			 LEGACY_VER_FIRMWARE);
+
+static struct attribute *legacy_mcu_attrs[] = {
+	&dev_attr_legacy_product_mcu.attr,
+	&dev_attr_legacy_protocol_mcu.attr,
+	&dev_attr_legacy_firmware_mcu.attr,
+	NULL,
+};
+
+static const struct attribute_group legacy_mcu_attr_group = {
+	.attrs = legacy_mcu_attrs,
+};
+
+LEGO_LEGACY_VERSION_ATTR(legacy_product_tx, "product_version", TX_DONGLE,
+			 LEGACY_VER_PRODUCT);
+LEGO_LEGACY_VERSION_ATTR(legacy_protocol_tx, "protocol_version", TX_DONGLE,
+			 LEGACY_VER_PROTOCOL);
+LEGO_LEGACY_VERSION_ATTR(legacy_firmware_tx, "firmware_version", TX_DONGLE,
+			 LEGACY_VER_FIRMWARE);
+
+static struct attribute *legacy_tx_dongle_attrs[] = {
+	&dev_attr_legacy_product_tx.attr,
+	&dev_attr_legacy_protocol_tx.attr,
+	&dev_attr_legacy_firmware_tx.attr,
+	NULL,
+};
+
+static const struct attribute_group legacy_tx_dongle_attr_group = {
+	.name = "tx_dongle",
+	.attrs = legacy_tx_dongle_attrs,
+};
+
+LEGO_LEGACY_VERSION_ATTR(legacy_product_left, "product_version",
+			 LEFT_CONTROLLER, LEGACY_VER_PRODUCT);
+LEGO_LEGACY_VERSION_ATTR(legacy_protocol_left, "protocol_version",
+			 LEFT_CONTROLLER, LEGACY_VER_PROTOCOL);
+LEGO_LEGACY_VERSION_ATTR(legacy_firmware_left, "firmware_version",
+			 LEFT_CONTROLLER, LEGACY_VER_FIRMWARE);
+
+static struct attribute *legacy_left_gamepad_attrs[] = {
+	&dev_attr_legacy_product_left.attr,
+	&dev_attr_legacy_protocol_left.attr,
+	&dev_attr_legacy_firmware_left.attr,
+	NULL,
+};
+
+static const struct attribute_group legacy_left_attr_group = {
+	.name = "left_handle",
+	.attrs = legacy_left_gamepad_attrs,
+};
+
+LEGO_LEGACY_VERSION_ATTR(legacy_product_right, "product_version",
+			 RIGHT_CONTROLLER, LEGACY_VER_PRODUCT);
+LEGO_LEGACY_VERSION_ATTR(legacy_protocol_right, "protocol_version",
+			 RIGHT_CONTROLLER, LEGACY_VER_PROTOCOL);
+LEGO_LEGACY_VERSION_ATTR(legacy_firmware_right, "firmware_version",
+			 RIGHT_CONTROLLER, LEGACY_VER_FIRMWARE);
+
+static struct attribute *legacy_right_gamepad_attrs[] = {
+	&dev_attr_legacy_product_right.attr,
+	&dev_attr_legacy_protocol_right.attr,
+	&dev_attr_legacy_firmware_right.attr,
+	NULL,
+};
+
+static const struct attribute_group legacy_right_attr_group = {
+	.name = "right_handle",
+	.attrs = legacy_right_gamepad_attrs,
+};
+
+static const struct attribute_group *legacy_top_level_attr_groups[] = {
+	&legacy_mcu_attr_group,
+	&legacy_tx_dongle_attr_group,
+	&legacy_left_attr_group,
+	&legacy_right_attr_group,
+	NULL,
+};
+
 static const struct attribute_group *top_level_attr_groups[] = {
 	&mcu_attr_group,	  &tx_dongle_attr_group,
 	&left_gamepad_attr_group, &right_gamepad_attr_group,
@@ -2528,14 +2742,32 @@ static struct mc_subled go_rgb_subled_info[] = {
 	},
 };
 
+static void hid_go_legacy_cfg_setup(struct go_cfg_drvdata *drvdata)
+{
+	u8 dev;
+
+	for (dev = USB_MCU; dev <= RIGHT_CONTROLLER; dev++)
+		hid_go_legacy_get_warn(drvdata, LEGACY_VERSION, 0x01, dev,
+				       CMD_MATCH_DEV, "version");
+}
+
 static void cfg_setup(struct work_struct *work)
 {
 	struct go_cfg_drvdata *drvdata = container_of(work, struct go_cfg_drvdata,
 						      go_cfg_setup.work);
 	int ret;
 
-	if (drvdata->legacy)
-		return; /* Legacy setup queries arrive with the feature patches. */
+	if (drvdata->legacy) {
+		hid_go_legacy_cfg_setup(drvdata);
+
+		ret = sysfs_create_groups(&drvdata->hdev->dev.kobj,
+					  legacy_top_level_attr_groups);
+		if (ret)
+			dev_err(&drvdata->hdev->dev,
+				"Failed to create legacy configuration attributes: %i\n",
+				ret);
+		return;
+	}
 
 	/* MCU Version Attrs */
 	ret = mcu_property_out(drvdata->hdev, MCU_CONFIG_DATA, GET_VERSION_DATA,
@@ -2769,7 +3001,10 @@ static void hid_go_cfg_remove(struct hid_device *hdev)
 	cancel_delayed_work_sync(&drvdata->go_cfg_setup);
 
 	guard(mutex)(&drvdata->cfg_mutex);
-	sysfs_remove_groups(&hdev->dev.kobj, top_level_attr_groups);
+	if (drvdata->legacy)
+		sysfs_remove_groups(&hdev->dev.kobj, legacy_top_level_attr_groups);
+	else
+		sysfs_remove_groups(&hdev->dev.kobj, top_level_attr_groups);
 	hid_hw_close(hdev);
 	hid_hw_stop(hdev);
 	hid_set_drvdata(hdev, NULL);
