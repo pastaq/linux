@@ -38,6 +38,12 @@
 #define GO_GP_RESET_SUCCESS	0x01
 #define GO_PACKET_SIZE		64
 #define GO_COMMAND_TIMEOUT_MS	50
+#define GO_VENDOR_USAGE_PAGE	0xFFA0
+
+enum go_hw_gen {
+	GO_GEN_2,
+	GO_GEN_LEGACY,
+};
 
 /*
  * Fields of an armed command a reply must agree with. The legacy protocol
@@ -71,6 +77,7 @@ struct go_cfg_drvdata {
 	struct hid_go_cmd cmd;
 	struct hid_device *hdev;
 	struct mutex cfg_mutex; /*ensure single synchronous output report*/
+	bool legacy;
 
 	/* Gamepad Variables */
 	u8 fps_mode;
@@ -764,6 +771,118 @@ static int hid_go_set_event_return(struct command_report *cmd_rep)
 	return 0;
 }
 
+/*
+ * Legacy (2023) Legion Go config protocol. Output frames carry a length
+ * byte at [1] counting [1] through the trailing sequence byte, and input
+ * frames identify replies by that length byte, which always terminates in
+ * 0x01. Success is reported by the status byte at [5], not by the result
+ * byte.
+ */
+#define GO_LEGACY_TIMEOUT_MS		500
+#define GO_LEGACY_RETRIES		3
+
+enum legacy_command_id {
+	LEGACY_RESET			= 0x05,
+	LEGACY_GET_AUTO_SLEEP_TIME	= 0x32,
+	LEGACY_SET_AUTO_SLEEP_TIME	= 0x33,
+	LEGACY_GYRO_CAL			= 0x41,
+	LEGACY_GYRO_CAL_STOP		= 0x42,
+	LEGACY_CAL			= 0x55,
+	LEGACY_CAL_STOP			= 0x56,
+	LEGACY_VIBRATION		= 0x67,
+	LEGACY_LAYOUT			= 0x69,
+	LEGACY_GYRO			= 0x6a,
+	LEGACY_TOUCHPAD			= 0x6b,
+	LEGACY_FPS_SWITCH		= 0x6d,
+	LEGACY_FPS_MODE			= 0x6e,
+	LEGACY_RGB_ENABLE		= 0x70,
+	LEGACY_RGB_PROFILE		= 0x71,
+	LEGACY_RGB_SET			= 0x72,
+	LEGACY_RGB_QUICK		= 0x73,
+	LEGACY_DEVICE_STATE		= 0x74,
+	LEGACY_TRACKPAD			= 0x76,
+	LEGACY_VERSION			= 0x79,
+	LEGACY_TRIGGER_DZ		= 0x85,
+};
+
+enum legacy_input_id {
+	LEGACY_EVT_GYRO_CAL_DONE	= 0x43,
+	LEGACY_EVT_CAL_DONE		= 0x57,
+	LEGACY_EVT_DEVICE_STATE		= 0x74,
+};
+
+enum legacy_error {
+	LEGACY_ERR_NOT_ACTIVE		= 0x02,
+	LEGACY_ERR_WRONG_DEVICE		= 0x03,
+	LEGACY_ERR_VALUE_REJECTED	= 0x04,
+	LEGACY_ERR_CAL_STOP		= 0x05,
+};
+
+static int hid_go_legacy_errno(u8 code)
+{
+	switch (code) {
+	case LEGACY_ERR_VALUE_REJECTED:
+		return -EINVAL;
+	default:
+		return -EIO;
+	}
+}
+
+/*
+ * Classify a legacy SET ack. A success frame is six bytes with status 0x01
+ * at [5]. Fail frames are longer and carry an error code at [len - 1].
+ */
+static int hid_go_legacy_ack(const struct command_report *cmd_rep)
+{
+	int len = cmd_rep->id;
+
+	if (len < 6 || len >= GO_PACKET_SIZE)
+		return -EBADMSG;
+
+	if (cmd_rep->data[0] == 0x01)
+		return 0;
+
+	return hid_go_legacy_errno(cmd_rep->data[len - 6]);
+}
+
+static int hid_go_legacy_raw_event(struct go_cfg_drvdata *drvdata,
+				   struct command_report *cmd_rep)
+{
+	switch (cmd_rep->cmd) {
+	case LEGACY_EVT_GYRO_CAL_DONE:
+	case LEGACY_EVT_CAL_DONE:
+	case LEGACY_EVT_DEVICE_STATE:
+		/* Inbound events gain handlers with their feature patches. */
+		return 0;
+	default:
+		return hid_go_legacy_ack(cmd_rep);
+	}
+}
+
+/*
+ * The config interface is the one exposing the vendor 0xFFA0 usage page
+ * with an output report id 0x05. This holds for both hardware generations
+ * and does not depend on endpoint numbering.
+ */
+static bool hid_go_is_config_iface(struct hid_device *hdev)
+{
+	struct hid_report *report;
+	int i;
+
+	list_for_each_entry(report, &hdev->report_enum[HID_OUTPUT_REPORT].report_list,
+			    list) {
+		if (report->id != GO_OUTPUT_REPORT_ID)
+			continue;
+
+		for (i = 0; i < report->maxfield; i++) {
+			if ((report->field[i]->application >> 16) == GO_VENDOR_USAGE_PAGE)
+				return true;
+		}
+	}
+
+	return false;
+}
+
 static int get_endpoint_address(struct hid_device *hdev)
 {
 	struct usb_interface *intf = to_usb_interface(hdev->dev.parent);
@@ -791,6 +910,11 @@ static int hid_go_raw_event(struct hid_device *hdev, struct hid_report *report,
 		goto passthrough;
 
 	cmd_rep = (struct command_report *)data;
+
+	if (drvdata->legacy) {
+		ret = hid_go_legacy_raw_event(drvdata, cmd_rep);
+		goto consume;
+	}
 
 	switch (cmd_rep->id) {
 	case MCU_CONFIG_DATA:
@@ -833,6 +957,7 @@ static int hid_go_raw_event(struct hid_device *hdev, struct hid_report *report,
 	default:
 		goto passthrough;
 	}
+consume:
 	dev_dbg(&hdev->dev, "Rx data as raw input report: [%*ph]\n",
 		GO_PACKET_SIZE, data);
 
@@ -2409,6 +2534,9 @@ static void cfg_setup(struct work_struct *work)
 						      go_cfg_setup.work);
 	int ret;
 
+	if (drvdata->legacy)
+		return; /* Legacy setup queries arrive with the feature patches. */
+
 	/* MCU Version Attrs */
 	ret = mcu_property_out(drvdata->hdev, MCU_CONFIG_DATA, GET_VERSION_DATA,
 			       PRODUCT_VERSION, USB_MCU, NULL, 0);
@@ -2650,6 +2778,7 @@ static void hid_go_cfg_remove(struct hid_device *hdev)
 static int hid_go_probe(struct hid_device *hdev, const struct hid_device_id *id)
 {
 	struct go_cfg_drvdata *drvdata;
+	bool legacy;
 	int ret, ep;
 
 	if (!hid_is_usb(hdev))
@@ -2664,12 +2793,14 @@ static int hid_go_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	}
 
 	ep = get_endpoint_address(hdev);
-	if (ep == GO_GP_INTF_IN) {
+	legacy = id->driver_data == GO_GEN_LEGACY;
+	if (ep == GO_GP_INTF_IN || (legacy && hid_go_is_config_iface(hdev))) {
 		drvdata = devm_kzalloc(&hdev->dev, sizeof(*drvdata), GFP_KERNEL);
 		if (!drvdata)
 			return -ENOMEM;
 
 		hid_set_drvdata(hdev, drvdata);
+		drvdata->legacy = legacy;
 		drvdata->hdev = hdev;
 		mutex_init(&drvdata->cfg_mutex);
 		init_completion(&drvdata->cmd.done);
@@ -2731,6 +2862,18 @@ static const struct hid_device_id hid_go_devices[] = {
 			 USB_DEVICE_ID_LENOVO_LEGION_GO2_DUAL_DINPUT) },
 	{ HID_USB_DEVICE(USB_VENDOR_ID_LENOVO,
 			 USB_DEVICE_ID_LENOVO_LEGION_GO2_FPS) },
+	{ HID_USB_DEVICE(USB_VENDOR_ID_LENOVO,
+			 USB_DEVICE_ID_LENOVO_LEGION_GO_XINPUT),
+	  .driver_data = GO_GEN_LEGACY },
+	{ HID_USB_DEVICE(USB_VENDOR_ID_LENOVO,
+			 USB_DEVICE_ID_LENOVO_LEGION_GO_DINPUT),
+	  .driver_data = GO_GEN_LEGACY },
+	{ HID_USB_DEVICE(USB_VENDOR_ID_LENOVO,
+			 USB_DEVICE_ID_LENOVO_LEGION_GO_DUAL_DINPUT),
+	  .driver_data = GO_GEN_LEGACY },
+	{ HID_USB_DEVICE(USB_VENDOR_ID_LENOVO,
+			 USB_DEVICE_ID_LENOVO_LEGION_GO_FPS),
+	  .driver_data = GO_GEN_LEGACY },
 	{}
 };
 MODULE_DEVICE_TABLE(hid, hid_go_devices);
