@@ -2572,6 +2572,28 @@ static void cfg_setup(struct work_struct *work)
 			"Failed to retrieve RIGHT_CONTROLLER Hardware Generation: %i\n", ret);
 		return;
 	}
+
+	ret = sysfs_create_groups(&drvdata->hdev->dev.kobj, top_level_attr_groups);
+	if (ret) {
+		dev_err(&drvdata->hdev->dev,
+			"Failed to create gamepad configuration attributes: %i\n", ret);
+		return;
+	}
+
+	ret = devm_led_classdev_multicolor_register(&drvdata->hdev->dev,
+						    &drvdata->led_mc);
+	if (ret) {
+		dev_err(&drvdata->hdev->dev, "Failed to create RGB device: %i\n",
+			ret);
+		return;
+	}
+
+	ret = devm_device_add_group(drvdata->led_mc.led_cdev.dev, &rgb_attr_group);
+	if (ret) {
+		dev_err(&drvdata->hdev->dev,
+			"Failed to create RGB configuration attributes: %i\n", ret);
+		return;
+	}
 }
 
 static int hid_go_cfg_probe(struct hid_device *hdev,
@@ -2596,26 +2618,6 @@ static int hid_go_cfg_probe(struct hid_device *hdev,
 					  sizeof(go_rgb_subled_info), GFP_KERNEL);
 	if (!drvdata->led_mc.subled_info)
 		return -ENOMEM;
-
-	ret = sysfs_create_groups(&hdev->dev.kobj, top_level_attr_groups);
-	if (ret) {
-		dev_err_probe(&hdev->dev, ret,
-			      "Failed to create gamepad configuration attributes\n");
-		return ret;
-	}
-
-	ret = devm_led_classdev_multicolor_register(&hdev->dev, &drvdata->led_mc);
-	if (ret) {
-		dev_err_probe(&hdev->dev, ret, "Failed to create RGB device\n");
-		return ret;
-	}
-
-	ret = devm_device_add_group(drvdata->led_mc.led_cdev.dev, &rgb_attr_group);
-	if (ret) {
-		dev_err_probe(&hdev->dev, ret,
-			      "Failed to create RGB configuration attributes\n");
-		return ret;
-	}
 
 	/* Executing calls prior to returning from probe will lock the MCU. Schedule
 	 * initial data call after probe has completed and MCU can accept calls.
