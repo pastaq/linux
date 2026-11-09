@@ -91,6 +91,8 @@ struct go_cfg_drvdata {
 	/* Gamepad Variables */
 	u8 fps_mode;
 	u8 gp_mode;
+	u8 legacy_fps_switch;
+	u8 legacy_fps_mode;
 	u32 legacy_dpi_current;
 	u32 legacy_dpi_values[4];
 	u8 legacy_abxy_mode;
@@ -940,7 +942,31 @@ enum legacy_feature {
 	LFEAT_TRIGG_DZ_RIGHT,
 	LFEAT_CAL_LEFT,
 	LFEAT_CAL_RIGHT,
+	LFEAT_FPS_SWITCH,
+	LFEAT_FPS_MODE,
 };
+
+static int hid_go_legacy_fps_event(struct go_cfg_drvdata *drvdata,
+				   struct command_report *cmd_rep)
+{
+	if (cmd_rep->id < 6)
+		return -EBADMSG;
+
+	switch (cmd_rep->sub_cmd) {
+	case 0x01:
+		if (cmd_rep->cmd == LEGACY_FPS_SWITCH)
+			drvdata->legacy_fps_switch = cmd_rep->data[0];
+		else
+			drvdata->legacy_fps_mode = cmd_rep->data[0];
+
+		set_bit(cmd_rep->cmd == LEGACY_FPS_SWITCH ? LFEAT_FPS_SWITCH :
+							LFEAT_FPS_MODE,
+			&drvdata->legacy_features);
+		return 0;
+	default:
+		return hid_go_legacy_ack(cmd_rep); /* SET acks */
+	}
+}
 
 static const char *const legacy_cal_state_text[] = {
 	[0] = "idle",
@@ -1246,6 +1272,9 @@ static int hid_go_legacy_raw_event(struct go_cfg_drvdata *drvdata,
 		return hid_go_legacy_auto_sleep_event(drvdata, cmd_rep);
 	case LEGACY_DPI:
 		return hid_go_legacy_dpi_event(drvdata, cmd_rep);
+	case LEGACY_FPS_MODE:
+	case LEGACY_FPS_SWITCH:
+		return hid_go_legacy_fps_event(drvdata, cmd_rep);
 	case LEGACY_GYRO:
 		return hid_go_legacy_gyro_event(drvdata, cmd_rep);
 	case LEGACY_TOUCHPAD:
@@ -2919,6 +2948,86 @@ static int legacy_bool_parse(const char *buf, u8 on, u8 *out)
 	return 0;
 }
 
+/* Legacy (2023) FPS mode attributes */
+static ssize_t legacy_fps_switch_status_show(struct device *dev,
+					     struct device_attribute *attr,
+					     char *buf)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 content[1] = { RIGHT_CONTROLLER };
+	int ret;
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_FPS_SWITCH, 0x01,
+				    content, sizeof(content), 0, 0);
+	if (ret)
+		return ret;
+
+	if (!test_bit(LFEAT_FPS_SWITCH, &drvdata->legacy_features))
+		return -ENODEV;
+
+	/* Raw 0 = gamepad, 1 = fps; the text table is one-based. */
+	if (drvdata->legacy_fps_switch + 1 >= ARRAY_SIZE(fps_switch_text))
+		return -ENODEV;
+
+	return sysfs_emit(buf, "%s\n",
+			  fps_switch_text[drvdata->legacy_fps_switch + 1]);
+}
+
+static ssize_t legacy_fps_mode_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 dev_byte = UNSPECIFIED;
+	int ret;
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_FPS_MODE, 0x01,
+				    &dev_byte, sizeof(dev_byte), 0, 0);
+	if (ret)
+		return ret;
+
+	if (!test_bit(LFEAT_FPS_MODE, &drvdata->legacy_features))
+		return -ENODEV;
+
+	return sysfs_emit(buf, "%u\n", drvdata->legacy_fps_mode);
+}
+
+static ssize_t legacy_fps_mode_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 content[2] = { UNSPECIFIED };
+	int ret;
+
+	ret = kstrtou8(buf, 10, &content[1]);
+	if (ret)
+		return ret;
+
+	if (content[1] < 1 || content[1] > 4)
+		return -EINVAL;
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_FPS_MODE, 0x02,
+				    content, sizeof(content), 0, 0);
+	if (ret)
+		return ret;
+
+	drvdata->legacy_fps_mode = content[1];
+	set_bit(LFEAT_FPS_MODE, &drvdata->legacy_features);
+
+	return count;
+}
+
+static ssize_t legacy_fps_mode_index_show(struct device *dev,
+					  struct device_attribute *attr,
+					  char *buf)
+{
+	return sysfs_emit(buf, "1 2 3 4\n");
+}
+
+static DEVICE_ATTR_RO_NAMED(legacy_fps_switch_status, "fps_switch_status");
+static DEVICE_ATTR_RW_NAMED(legacy_fps_mode, "fps_mode");
+static DEVICE_ATTR_RO_NAMED(legacy_fps_mode_index, "fps_mode_index");
+
 /* Legacy (2023) mouse DPI attributes */
 static int legacy_dpi_get_list(struct go_cfg_drvdata *drvdata)
 {
@@ -3810,6 +3919,9 @@ LEGO_LEGACY_VERSION_ATTR(legacy_firmware_mcu, "firmware_version", USB_MCU,
 
 static struct attribute *legacy_mcu_attrs[] = {
 	&dev_attr_legacy_abxy.attr,
+	&dev_attr_legacy_fps_mode.attr,
+	&dev_attr_legacy_fps_mode_index.attr,
+	&dev_attr_legacy_fps_switch_status.attr,
 	&dev_attr_legacy_fps_mode_dpi.attr,
 	&dev_attr_legacy_fps_mode_dpi_index.attr,
 	&dev_attr_legacy_gamepad_mode.attr,
@@ -3987,8 +4099,11 @@ static void hid_go_legacy_cfg_setup(struct go_cfg_drvdata *drvdata)
 				       CMD_MATCH_DEV, "trigger deadzone");
 	}
 
-	dev = LEFT_CONTROLLER;
-	dev = UNSPECIFIED;
+	hid_go_legacy_get_warn(drvdata, LEGACY_FPS_SWITCH, 0x01,
+			       RIGHT_CONTROLLER, 0, "FPS switch status");
+	hid_go_legacy_get_warn(drvdata, LEGACY_FPS_MODE, 0x01, UNSPECIFIED, 0,
+			       "FPS mode");
+
 	hid_go_legacy_get_warn(drvdata, LEGACY_RGB_ENABLE, 0x01, UNSPECIFIED,
 			       0, "RGB enable");
 	hid_go_legacy_get_warn(drvdata, LEGACY_RGB_ENABLE, 0x04, UNSPECIFIED,
