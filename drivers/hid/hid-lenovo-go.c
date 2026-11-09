@@ -95,6 +95,7 @@ struct go_cfg_drvdata {
 	u8 legacy_gyro_status[RIGHT_CONTROLLER + 1];
 	u8 legacy_legion_mode;
 	u8 legacy_sensor_data[RIGHT_CONTROLLER + 1];
+	u8 legacy_touchpad;
 	u8 gp_left_auto_sleep_time;
 	u8 gp_left_gyro_cal_status;
 	u8 gp_left_joy_cal_status;
@@ -918,7 +919,24 @@ enum legacy_feature {
 	LFEAT_GYRO_RIGHT,
 	LFEAT_SENSOR_DATA_LEFT,
 	LFEAT_SENSOR_DATA_RIGHT,
+	LFEAT_TOUCHPAD,
 };
+
+static int hid_go_legacy_touchpad_event(struct go_cfg_drvdata *drvdata,
+					struct command_report *cmd_rep)
+{
+	if (cmd_rep->id < 6)
+		return -EBADMSG;
+
+	switch (cmd_rep->sub_cmd) {
+	case 0x01:
+		drvdata->legacy_touchpad = cmd_rep->data[0];
+		set_bit(LFEAT_TOUCHPAD, &drvdata->legacy_features);
+		return 0;
+	default:
+		return hid_go_legacy_ack(cmd_rep); /* SET acks */
+	}
+}
 
 static int hid_go_legacy_gyro_event(struct go_cfg_drvdata *drvdata,
 				    struct command_report *cmd_rep)
@@ -1051,6 +1069,8 @@ static int hid_go_legacy_raw_event(struct go_cfg_drvdata *drvdata,
 		return hid_go_legacy_auto_sleep_event(drvdata, cmd_rep);
 	case LEGACY_GYRO:
 		return hid_go_legacy_gyro_event(drvdata, cmd_rep);
+	case LEGACY_TOUCHPAD:
+		return hid_go_legacy_touchpad_event(drvdata, cmd_rep);
 	case LEGACY_LAYOUT:
 		return hid_go_legacy_layout_event(drvdata, cmd_rep);
 	case LEGACY_VERSION:
@@ -2670,7 +2690,6 @@ static const struct attribute_group touchpad_attr_group = {
 	.attrs = touchpad_attrs,
 };
 
-/* Legacy (2023) gyro attributes */
 static ssize_t legacy_bool_show(struct go_cfg_drvdata *drvdata, char *buf,
 				enum legacy_feature feat, u8 val, u8 on)
 {
@@ -2700,6 +2719,59 @@ static int legacy_bool_parse(const char *buf, u8 on, u8 *out)
 	return 0;
 }
 
+/* Legacy (2023) touchpad attributes */
+static ssize_t legacy_touchpad_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 dev_byte = LEFT_CONTROLLER;
+	int ret;
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_TOUCHPAD, 0x01,
+				    &dev_byte, sizeof(dev_byte), 0, 0);
+	if (ret)
+		return ret;
+
+	return legacy_bool_show(drvdata, buf, LFEAT_TOUCHPAD,
+				drvdata->legacy_touchpad, 1);
+}
+
+static ssize_t legacy_touchpad_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
+{
+	struct go_cfg_drvdata *drvdata = hid_get_drvdata(to_hid_device(dev));
+	u8 content[2] = { UNSPECIFIED };
+	int ret;
+
+	ret = legacy_bool_parse(buf, 1, &content[1]);
+	if (ret)
+		return ret;
+
+	ret = hid_go_legacy_request(drvdata->hdev, LEGACY_TOUCHPAD, 0x02,
+				    content, sizeof(content), 0, 0);
+	if (ret)
+		return ret;
+
+	drvdata->legacy_touchpad = content[1];
+	set_bit(LFEAT_TOUCHPAD, &drvdata->legacy_features);
+
+	return count;
+}
+
+static DEVICE_ATTR_RW_NAMED(legacy_touchpad, "enabled");
+
+static struct attribute *legacy_touchpad_attrs[] = {
+	&dev_attr_legacy_touchpad.attr,
+	NULL,
+};
+
+static const struct attribute_group legacy_touchpad_attr_group = {
+	.name = "touchpad",
+	.attrs = legacy_touchpad_attrs,
+};
+
+/* Legacy (2023) gyro attributes */
 static ssize_t legacy_gyro_show(struct device *dev,
 				struct device_attribute *attr, char *buf,
 				enum dev_type device_type)
@@ -3151,6 +3223,7 @@ static const struct attribute_group *legacy_top_level_attr_groups[] = {
 	&legacy_tx_dongle_attr_group,
 	&legacy_left_attr_group,
 	&legacy_right_attr_group,
+	&legacy_touchpad_attr_group,
 	NULL,
 };
 
@@ -3232,6 +3305,9 @@ static void hid_go_legacy_cfg_setup(struct go_cfg_drvdata *drvdata)
 		hid_go_legacy_get_warn(drvdata, LEGACY_GYRO, 0x08, dev,
 				       CMD_MATCH_DEV, "gyro sensor data");
 	}
+
+	hid_go_legacy_get_warn(drvdata, LEGACY_TOUCHPAD, 0x01, LEFT_CONTROLLER,
+			       0, "touchpad state");
 
 	/* ABXY layout lives in right-pad storage; legion swap in the MCU. */
 	hid_go_legacy_get_warn(drvdata, LEGACY_LAYOUT, 0x01, RIGHT_CONTROLLER,
