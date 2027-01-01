@@ -381,6 +381,7 @@ struct claw_drvdata {
 	bool rgb_enabled;
 	bool rgb_led_dev; /* The LED class device is registered */
 	bool rgb_dirty; /* A queued RGB update is pending, cleared on apply or give-up */
+	u8 rgb_retries; /* Consecutive write failures by the RGB queue worker */
 	u8 rgb_speed;
 	u16 rgb_addr;
 	u32 rgb_seq; /* Bumped on every queued update, guards rgb_dirty */
@@ -862,7 +863,6 @@ static ssize_t reset_store(struct device *dev, struct device_attribute *attr,
 {
 	struct hid_device *hdev = to_hid_device(dev);
 	struct claw_drvdata *drvdata = hid_get_drvdata(hdev);
-	bool busy;
 	bool val;
 	int ret;
 
@@ -879,13 +879,16 @@ static ssize_t reset_store(struct device *dev, struct device_attribute *attr,
 	if (!val)
 		return -EINVAL;
 
+	/* rom_mutex pins the suspended check against commit and drain. */
+	guard(mutex)(&drvdata->rom_mutex);
+	if (READ_ONCE(drvdata->suspended))
+		return -EBUSY;
+
 	ret = claw_hw_output_report(hdev, CLAW_COMMAND_TYPE_RESET_DEVICE, NULL, 0, 0);
 	if (ret)
 		return ret;
 
 	/* The reset discards uncommitted state, so re-read what the MCU kept */
-	guard(mutex)(&drvdata->rom_mutex);
-	busy = READ_ONCE(drvdata->suspended);
 
 	scoped_guard(spinlock_irqsave, &drvdata->mode_lock)
 		scoped_guard(spinlock_irqsave, &drvdata->frame_lock) {
@@ -898,13 +901,10 @@ static ssize_t reset_store(struct device *dev, struct device_attribute *attr,
 			smp_store_release(&drvdata->resync, true);
 		}
 
-	if (!busy)
-		/* MCU can take up to 500ms to be ready after reset */
-		schedule_delayed_work(&drvdata->cfg_resume,
-				      msecs_to_jiffies(500));
+	/* MCU can take up to 500ms to be ready after reset */
+	schedule_delayed_work(&drvdata->cfg_resume, msecs_to_jiffies(500));
 
-	/* Resume arms the re-read on its own, the resync flag is set */
-	return busy ? -EBUSY : count;
+	return count;
 }
 static DEVICE_ATTR_WO(reset);
 
@@ -1412,10 +1412,6 @@ static int claw_write_rgb_state(struct claw_drvdata *drvdata, u32 seq)
 		report.brightness = drvdata->rgb_brightness;
 	}
 
-	/* Pairs with smp_store_release from claw_resume */
-	if (smp_load_acquire(&drvdata->resync))
-		return -EBUSY;
-
 	/* Loop through (up to) 8 pages of RGB data */
 	for (f = 0; f < drvdata->rgb_frame_count; f++) {
 		scoped_guard(spinlock_irqsave, &drvdata->frame_lock)
@@ -1583,20 +1579,26 @@ static int claw_apply_frostfire(struct claw_drvdata *drvdata, u32 seq)
 	return claw_write_rgb_state(drvdata, seq);
 }
 
-/* multi_intensity_store() writes subled_info under led_access */
-static void claw_rgb_snapshot_color(struct claw_drvdata *drvdata)
+/* Caller must hold led_access and frame_lock */
+static void claw_rgb_snapshot_color_locked(struct claw_drvdata *drvdata)
 {
-	struct led_classdev *led_cdev = &drvdata->led_mc.led_cdev;
 	struct mc_subled *subleds = drvdata->led_mc.subled_info;
 	struct rgb_zone color;
 
-	guard(mutex)(&led_cdev->led_access);
 	color.red = subleds[0].intensity;
 	color.green = subleds[1].intensity;
 	color.blue = subleds[2].intensity;
 
+	lockdep_assert_held(&drvdata->led_mc.led_cdev.led_access);
+	lockdep_assert_held(&drvdata->frame_lock);
+	drvdata->rgb_color = color;
+}
+
+static void claw_rgb_snapshot_color(struct claw_drvdata *drvdata)
+{
+	guard(mutex)(&drvdata->led_mc.led_cdev.led_access);
 	scoped_guard(spinlock_irqsave, &drvdata->frame_lock)
-		drvdata->rgb_color = color;
+		claw_rgb_snapshot_color_locked(drvdata);
 }
 
 /* Apply current state to device */
@@ -1611,10 +1613,6 @@ static int claw_apply_rgb_state(struct claw_drvdata *drvdata)
 
 	guard(mutex)(&drvdata->rom_mutex);
 	if (READ_ONCE(drvdata->suspended))
-		return -EBUSY;
-
-	/* Pairs with smp_store_release from claw_resume and reset_store */
-	if (smp_load_acquire(&drvdata->resync))
 		return -EBUSY;
 
 	claw_rgb_snapshot_color(drvdata);
@@ -1667,10 +1665,38 @@ static void claw_rgb_queue_fn(struct work_struct *work)
 	}
 
 	ret = claw_apply_rgb_state(drvdata);
-	if (ret == -EBUSY)
-		return; /* claw_resume_fn re-arms the queue on resume */
-	if (ret)
+	if (ret == -EBUSY) {
+		if (!READ_ONCE(drvdata->suspended))
+			queue_delayed_work(system_dfl_wq, &drvdata->rgb_queue,
+					   msecs_to_jiffies(500));
+		return;
+	}
+
+	if (ret) {
 		dev_err(&drvdata->hdev->dev, "Failed to apply RGB state: %d\n", ret);
+
+		if (READ_ONCE(drvdata->suspended))
+			return;
+
+		/* A store resets the retry count under this lock. */
+		scoped_guard(spinlock_irqsave, &drvdata->frame_lock) {
+			if (drvdata->rgb_retries < 3) {
+				drvdata->rgb_retries++;
+				queue_delayed_work(system_dfl_wq, &drvdata->rgb_queue,
+						   msecs_to_jiffies(500));
+				return;
+			}
+
+			dev_warn(&drvdata->hdev->dev,
+				 "Giving up on RGB update, device state is stale\n");
+			/* Pairs with the loads in commit_store and cfg_setup_fn */
+			smp_store_release(&drvdata->rgb_dirty, false);
+		}
+		return;
+	}
+
+	scoped_guard(spinlock_irqsave, &drvdata->frame_lock)
+		drvdata->rgb_retries = 0;
 
 	/* Pairs with smp_store_release from claw_rgb_schedule_locked */
 	if (smp_load_acquire(&drvdata->rgb_dirty))
@@ -1682,6 +1708,7 @@ static void claw_rgb_schedule_locked(struct claw_drvdata *drvdata)
 {
 	lockdep_assert_held(&drvdata->frame_lock);
 
+	drvdata->rgb_retries = 0;
 	drvdata->rgb_seq++;
 	/* Pairs with the loads in cfg_resume_fn and cfg_setup_fn */
 	smp_store_release(&drvdata->rgb_dirty, true);
@@ -2105,7 +2132,7 @@ try_commit:
 		if (READ_ONCE(drvdata->suspended))
 			return;
 
-		/* frame_lock pairs with the budget reset in claw_resume */
+		/* frame_lock pairs with the retry count reset in claw_resume */
 		scoped_guard(spinlock_irqsave, &drvdata->frame_lock) {
 			retry = drvdata->resync_retries <
 				CLAW_RESYNC_MAX_RETRIES;
@@ -2126,8 +2153,13 @@ try_commit:
 	if (rgb_reread && rgb_registered) {
 		/* led_access before frame_lock, as in claw_rgb_snapshot_color(). */
 		guard(mutex)(&drvdata->led_mc.led_cdev.led_access);
-		scoped_guard(spinlock_irqsave, &drvdata->frame_lock)
-			claw_rgb_publish_locked(drvdata);
+		scoped_guard(spinlock_irqsave, &drvdata->frame_lock) {
+			/* Pairs with smp_store_release from claw_rgb_schedule_locked */
+			if (smp_load_acquire(&drvdata->rgb_dirty))
+				claw_rgb_snapshot_color_locked(drvdata);
+			else
+				claw_rgb_publish_locked(drvdata);
+		}
 	}
 
 	if (clear_resync) {
@@ -2387,6 +2419,9 @@ static int claw_resume(struct hid_device *hdev, bool resync)
 	scoped_guard(mutex, &drvdata->cfg_mutex)
 		/* Pairs with the READ_ONCE readers */
 		WRITE_ONCE(drvdata->suspended, false);
+
+	scoped_guard(spinlock_irqsave, &drvdata->frame_lock)
+		drvdata->rgb_retries = 0;
 
 	if (resync) {
 		/* The rom_mutex above pins the commit store re-check against this reset. */
